@@ -1,0 +1,43 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+credentials.json
+token.json
+*.key
+*.pem
+*.p12
+*.secret
+
+# Local State & Temp Media
+BLOGGER_MEMORY.md
+BLOGGER_MEMORY.md.bak
+fb_shared.json
+fb_tmp/
+
+# Python Build & Cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node (if any tooling is added)
+node_modules/
+
+# Logs & OS Temp Files
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~

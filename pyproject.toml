@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "msa-blogger-mcp"
+version = "1.0.0"
+description = "Zero-dependency Model Context Protocol (MCP) server for Google Blogger publishing, scheduling, metadata-free GitHub/jsDelivr image & SVG hosting, persistent blog memory, and Facebook cross-post deduplication/auditing."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+  { name = "Shoikat108", email = "shoikatali108@gmail.com" }
+]
+keywords = [
+  "mcp",
+  "model-context-protocol",
+  "blogger",
+  "google-blogger",
+  "blog-automation",
+  "jsdelivr",
+  "ai-tools",
+  "seo"
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Internet :: WWW/HTTP",
+  "Topic :: Software Development :: Libraries"
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Shoikat108/msa-blogger-mcp"
+Repository = "https://github.com/Shoikat108/msa-blogger-mcp"
+Issues = "https://github.com/Shoikat108/msa-blogger-mcp/issues"
+
+[project.scripts]
+msa-blogger-mcp = "msa_blogger_mcp.server:main"
+msa-blogger-mcp-auth = "msa_blogger_mcp.auth_setup:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
