@@ -1,7 +1,7 @@
 {
   "name": "msa-blogger-mcp",
-  "version": "1.3.0",
-  "description": "Production-grade zero-dependency MCP server for Google Blogger API v3 (blogs, posts, pages, labels, comments, AI-safe guardrails, metadata-free GitHub/jsDelivr CDN hosting, persistent memory & URL auditing).",
+  "version": "1.4.0",
+  "description": "Production-grade zero-dependency MCP server for Google Blogger API v3 (36 tools, 4 resources & 3 prompts: Markdown pipeline, SEO/CSS linter, multi-blog aliases, local backups, safe bulk ops & pluggable CDN image bridge).",
   "license": "MIT",
   "author": "Shoikat108 <shoikatali108@gmail.com>",
   "homepage": "https://github.com/Shoikat108/msa-blogger-mcp#readme",
@@ -33,11 +33,11 @@
   "scripts": {
     "lint": "python3 scripts/lint.py",
     "test": "python3 -m unittest discover -s tests -v",
-    "build": "python3 -m py_compile src/msa_blogger_mcp/__init__.py src/msa_blogger_mcp/__main__.py src/msa_blogger_mcp/config.py src/msa_blogger_mcp/validation.py src/msa_blogger_mcp/client.py src/msa_blogger_mcp/auth_setup.py src/msa_blogger_mcp/server.py run.py"
+    "build": "python3 -m compileall -q src run.py"
   },
   "files": [
     "bin/",
-    "src/",
+    "src/**/*.py",
     "run.py",
     "pyproject.toml",
     "server.json",

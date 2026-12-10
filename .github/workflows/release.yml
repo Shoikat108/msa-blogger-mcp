@@ -9,8 +9,8 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build, Test & Publish GitHub Release
+  build-and-github-release:
+    name: Build, Test & Create GitHub Release
     runs-on: ubuntu-latest
 
     steps:
@@ -38,7 +38,16 @@ jobs:
       - name: Build Python wheel/sdist & AntiGem Plugin ZIP
         run: |
           python -m build
+          python -c "import tarfile; names=[n for tf in __import__('pathlib').Path('dist').glob('*.tar.gz') for n in tarfile.open(tf).getnames()]; assert not any('LAUNCH_KIT.md' in n for n in names), 'LAUNCH_KIT.md must not be in sdist!'"
           python -c "import pathlib, zipfile; z=zipfile.ZipFile('dist/msa-blogger-mcp.zip','w',zipfile.ZIP_DEFLATED); root=pathlib.Path('antigem-plugin'); [z.write(p, str(p.relative_to(root))) for p in sorted(root.rglob('*')) if p.is_file()]; z.close()"
+
+      - name: Upload built Python distributions for OIDC publishing
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
 
       - name: Create GitHub Release with artifacts
         uses: softprops/action-gh-release@v2
@@ -49,17 +58,64 @@ jobs:
             dist/*.tar.gz
             dist/msa-blogger-mcp.zip
 
-      # Uncomment below after configuring PyPI Trusted Publishing (OIDC) or PYPI_API_TOKEN secret:
-      # - name: Publish package to PyPI
-      #   uses: pypa/gh-action-pypi-publish@release/v1
-      #   with:
-      #     packages-dir: dist/
-      #     skip-existing: true
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    needs: build-and-github-release
+    # Set repository variable ENABLE_PYPI_PUBLISH=true once Trusted Publisher is configured on pypi.org
+    if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/msa-blogger-mcp
+    permissions:
+      id-token: write
+      attestations: write
+      contents: read
 
-      # Uncomment below after adding NPM_TOKEN repository secret:
-      # - name: Publish universal wrapper to npm
-      #   run: |
-      #     npm config set //registry.npmjs.org/:_authToken=${NPM_TOKEN}
-      #     npm publish --access public
-      #   env:
-      #     NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - name: Download built Python distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish to PyPI with PEP 740 provenance attestations
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          attestations: true
+          skip-existing: true
+
+  publish-npm:
+    name: Publish Universal Launcher to npm (OIDC Trusted Publishing)
+    needs: build-and-github-release
+    # Set repository variable ENABLE_NPM_PUBLISH=true once Trusted Publisher / NPM_TOKEN is configured on npmjs.com
+    if: ${{ vars.ENABLE_NPM_PUBLISH == 'true' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/msa-blogger-mcp
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22 (supports OIDC npm Trusted Publishing + provenance)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify LAUNCH_KIT.md is excluded from npm tarball & publish with provenance
+        run: |
+          npm pack --dry-run 2>&1 | tee /tmp/npm-pack.txt
+          if grep -q "LAUNCH_KIT.md" /tmp/npm-pack.txt; then
+            echo "Error: LAUNCH_KIT.md leaked into npm tarball!" >&2
+            exit 1
+          fi
+          npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

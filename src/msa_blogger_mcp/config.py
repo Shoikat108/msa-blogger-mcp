@@ -1,5 +1,6 @@
 """Cross-platform, environment-first configuration loader for msa-blogger-mcp."""
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -31,6 +32,52 @@ def _parse_dotenv(env_path: Path) -> Dict[str, str]:
     except OSError:
         return values
     return values
+
+
+def _parse_blog_aliases(raw: str, aliases_file: Path) -> Dict[str, str]:
+    """Parse blog aliases from BLOGGER_BLOG_ALIASES (JSON or k=v,k2=v2) merged with optional aliases.json."""
+    aliases: Dict[str, str] = {}
+    if aliases_file.is_file():
+        try:
+            loaded = json.loads(aliases_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                for k, v in loaded.items():
+                    ks, vs = str(k).strip(), str(v).strip()
+                    if ks and vs:
+                        aliases[ks] = vs
+        except Exception:
+            pass
+
+    text = (raw or "").strip()
+    if not text:
+        return aliases
+
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    ks, vs = str(k).strip(), str(v).strip()
+                    if ks and vs:
+                        aliases[ks] = vs
+                return aliases
+        except Exception:
+            pass
+
+    for pair in text.split(","):
+        pair = pair.strip()
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            ks, vs = k.strip(), v.strip()
+            if ks and vs:
+                aliases[ks] = vs
+        elif ":" in pair:
+            k, v = pair.split(":", 1)
+            ks, vs = k.strip().strip('"').strip("'"), v.strip().strip('"').strip("'")
+            if ks and vs:
+                aliases[ks] = vs
+
+    return aliases
 
 
 def secure_write_file(path: Path, content: str) -> None:
@@ -117,17 +164,37 @@ def load_settings() -> Dict[str, object]:
     ) or ("blogspot.com",)
 
     memory_file = get_existing_or_default_path("BLOGGER_MEMORY_PATH", "BLOGGER_MEMORY.md")
+    aliases_file = get_existing_or_default_path("BLOGGER_ALIASES_PATH", "aliases.json")
+    blog_aliases = _parse_blog_aliases(get_val("BLOGGER_BLOG_ALIASES", ""), aliases_file)
 
     raw_tmp = get_val("BLOGGER_FB_TMP_DIR", "")
     fb_tmp_dir = Path(raw_tmp).expanduser().resolve() if raw_tmp else (data_dir / "fb_tmp").resolve()
+
+    # Support both IMAGE_GITHUB_* (pluggable bridge) and legacy GITHUB_* seamlessly
+    gh_token = get_val("GITHUB_TOKEN", "")
+    gh_repo = get_val("GITHUB_REPO", "")
+    gh_branch = get_val("GITHUB_BRANCH", "main") or "main"
+
+    image_gh_token = get_val("IMAGE_GITHUB_TOKEN", "") or gh_token
+    image_gh_repo = get_val("IMAGE_GITHUB_REPO", "") or gh_repo
+    image_gh_branch = get_val("IMAGE_GITHUB_BRANCH", "") or gh_branch
+    imgbb_api_key = get_val("IMGBB_API_KEY", "")
+
+    # Support both MCP_HTTP_AUTH_TOKEN and MCP_API_KEY for Streamable HTTP / SSE auth
+    http_auth_token = get_val("MCP_HTTP_AUTH_TOKEN", "") or get_val("MCP_API_KEY", "")
 
     return {
         "data_dir": data_dir,
         "os_config_dir": os_cfg_dir,
         "blog_id": get_val("BLOGGER_BLOG_ID", ""),
-        "github_token": get_val("GITHUB_TOKEN", ""),
-        "github_repo": get_val("GITHUB_REPO", ""),
-        "github_branch": get_val("GITHUB_BRANCH", "main") or "main",
+        "blog_aliases": blog_aliases,
+        "github_token": gh_token,
+        "github_repo": gh_repo,
+        "github_branch": gh_branch,
+        "image_github_token": image_gh_token,
+        "image_github_repo": image_gh_repo,
+        "image_github_branch": image_gh_branch,
+        "imgbb_api_key": imgbb_api_key,
         "blog_domains": domains,
         "credentials_file": get_existing_or_default_path("BLOGGER_CREDENTIALS_PATH", "credentials.json"),
         "token_file": get_existing_or_default_path("BLOGGER_TOKEN_PATH", "token.json"),
@@ -140,5 +207,7 @@ def load_settings() -> Dict[str, object]:
         "memory_backup": Path(f"{memory_file}.bak"),
         "fb_shared_file": get_existing_or_default_path("BLOGGER_FB_SHARED_PATH", "fb_shared.json"),
         "fb_tmp_dir": fb_tmp_dir,
-        "mcp_api_key": get_val("MCP_API_KEY", ""),
+        "mcp_api_key": http_auth_token,
+        "mcp_http_auth_token": http_auth_token,
+        "backup_root": get_val("BLOGGER_BACKUP_ROOT", ""),
     }

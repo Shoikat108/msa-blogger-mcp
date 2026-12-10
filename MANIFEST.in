@@ -1,0 +1,20 @@
+include LICENSE
+include README.md
+include CHANGELOG.md
+include pyproject.toml
+
+recursive-include src *.py
+
+exclude LAUNCH_KIT.md
+exclude CONTRIBUTING.md
+exclude SECURITY.md
+exclude Dockerfile
+exclude .dockerignore
+exclude .npmignore
+exclude smithery.yaml
+exclude antigem-plugins.json
+recursive-exclude tests *
+recursive-exclude scripts *
+recursive-exclude .github *
+recursive-exclude antigem-plugin *
+global-exclude __pycache__ *.py[cod] .env token.json credentials.json

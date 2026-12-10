@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Production-grade zero-dependency MCP server for Google Blogger API v3 (stdio, Streamable HTTP & SSE)."""
+"""Production-grade zero-dependency MCP server for Google Blogger API v3 (Tools, Resources & Prompts)."""
 
 import argparse
 import base64
@@ -24,6 +24,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import __version__
 from .auth_setup import main as auth_cli_main
+from .backup_bulk import (
+    PathSecurityError,
+    format_post_as_markdown_with_frontmatter,
+    run_backup_blog,
+    run_bulk_find_replace,
+    run_bulk_manage_labels,
+    safe_post_filename,
+    safe_resolve_output_dir,
+)
 from .client import (
     blogger_api_json,
     format_google_api_error,
@@ -31,6 +40,19 @@ from .client import (
     log_stderr,
 )
 from .config import load_settings, secure_write_file
+from .content_engine import (
+    audit_post_html_content,
+    markdown_to_blogger_html,
+    sanitize_blogger_html,
+)
+from .image_bridge import upload_via_pluggable_bridge
+from .mcp_primitives import (
+    PROMPTS,
+    RESOURCE_TEMPLATES,
+    build_resources_list,
+    get_mcp_prompt,
+    read_mcp_resource,
+)
 from .validation import ValidationError, validate_tool_Input
 
 BLOGGER_API_BASE = "https://www.googleapis.com/blogger/v3"
@@ -178,6 +200,17 @@ def normalize_blog_url(raw_url: str) -> Tuple[str, str, str]:
     return clean_url, host, path
 
 
+def _resolve_content_format(args: Dict[str, Any], default: str = "html") -> str:
+    fmt = args.get("contentFormat") or args.get("content_format") or default
+    return str(fmt).strip().lower()
+
+
+def _prepare_html_body(raw_body: str, content_format: str) -> str:
+    if content_format == "markdown":
+        return markdown_to_blogger_html(raw_body, sanitize=True)
+    return raw_body
+
+
 def _compact_post(p: Dict[str, Any], include_body: bool = False, verbose: bool = False, blog_id: str = "") -> Dict[str, Any]:
     pid = str(p.get("id", ""))
     bid = str((p.get("blog") or {}).get("id") or blog_id or "")
@@ -258,6 +291,15 @@ class BloggerMCPServer:
             "publish_post": self.tool_publish_post,
             "revert_post_to_draft": self.tool_revert_post_to_draft,
             "delete_post": self.tool_delete_post,
+            # Content engineering & SEO superpowers
+            "preview_formatted_html": self.tool_preview_formatted_html,
+            "audit_post_html": self.tool_audit_post_html,
+            "upload_image_asset": self.tool_upload_image_asset,
+            # Power-user backup & safe bulk operations
+            "export_post_to_markdown": self.tool_export_post_to_markdown,
+            "backup_blog": self.tool_backup_blog,
+            "bulk_manage_labels": self.tool_bulk_manage_labels,
+            "bulk_find_replace": self.tool_bulk_find_replace,
             # Legacy post aliases (100% backward compatible)
             "create_blogger_post": self.tool_create_blogger_post,
             "schedule_blogger_post": self.tool_schedule_blogger_post,
@@ -288,13 +330,27 @@ class BloggerMCPServer:
         return self.cfg
 
     def _resolve_blog_id(self, args: Dict[str, Any]) -> Tuple[str, Optional[str]]:
-        bid = str(args.get("blog_id") or self.cfg.get("blog_id") or "").strip()
-        if not bid:
+        raw = str(args.get("blog_id") or self.cfg.get("blog_id") or "").strip()
+        if not raw:
             return "", (
                 "Error: BLOGGER_BLOG_ID is not configured. "
-                "Call `list_blogs` to discover your numeric Blog ID, or set BLOGGER_BLOG_ID / run `msa-blogger-mcp auth`."
+                "Call `list_blogs` to discover your numeric Blog ID, or set BLOGGER_BLOG_ID / BLOGGER_BLOG_ALIASES."
             )
-        return bid, None
+
+        aliases: Dict[str, str] = self.cfg.get("blog_aliases") or {}
+        if raw in aliases:
+            return str(aliases[raw]).strip(), None
+        low_map = {k.lower(): v for k, v in aliases.items()}
+        if raw.lower() in low_map:
+            return str(low_map[raw.lower()]).strip(), None
+
+        if not raw.isdigit():
+            known = ", ".join(sorted(aliases.keys())) if aliases else "(none configured)"
+            return "", (
+                f"Error: Unknown blog alias {raw!r}. Configured aliases: {known}. "
+                "Pass a numeric Blog ID (call `list_blogs` to list IDs) or define BLOGGER_BLOG_ALIASES."
+            )
+        return raw, None
 
     def _is_own_blog_host(self, host: str) -> bool:
         domains: Tuple[str, ...] = self.cfg["blog_domains"]
@@ -465,7 +521,10 @@ class BloggerMCPServer:
             }
             for b in raw_items
         ]
-        return json.dumps({"count": len(blogs), "blogs": blogs}, indent=2, ensure_ascii=False), False
+        out: Dict[str, Any] = {"count": len(blogs), "blogs": blogs}
+        if self.cfg.get("blog_aliases"):
+            out["configured_aliases"] = self.cfg["blog_aliases"]
+        return json.dumps(out, indent=2, ensure_ascii=False), False
 
     def tool_get_blog_info(self, args: Dict[str, Any]) -> Tuple[str, bool]:
         blog_url = str(args.get("blog_url", "")).strip()
@@ -494,7 +553,7 @@ class BloggerMCPServer:
         return json.dumps(info, indent=2, ensure_ascii=False), False
 
     # -------------------------------------------------------------------------
-    # 2. Post Management Tools
+    # 2. Post Management Tools (+ Markdown Pipeline)
     # -------------------------------------------------------------------------
 
     def tool_list_posts(self, args: Dict[str, Any]) -> Tuple[str, bool]:
@@ -503,10 +562,7 @@ class BloggerMCPServer:
             return b_err, True
 
         status_opt = str(args.get("status", "all")).lower()
-        if status_opt == "all":
-            statuses = ["LIVE", "DRAFT", "SCHEDULED"]
-        else:
-            statuses = [status_opt.upper()]
+        statuses = ["LIVE", "DRAFT", "SCHEDULED"] if status_opt == "all" else [status_opt.upper()]
 
         max_results = int(args.get("max_results", 10))
         include_body = bool(args.get("include_body", False))
@@ -523,10 +579,7 @@ class BloggerMCPServer:
         for st in statuses:
             q_parts.append(f"status={st}")
         if labels_arg:
-            if isinstance(labels_arg, list):
-                joined = ",".join(str(x).strip() for x in labels_arg if str(x).strip())
-            else:
-                joined = str(labels_arg).strip()
+            joined = ",".join(str(x).strip() for x in labels_arg if str(x).strip()) if isinstance(labels_arg, list) else str(labels_arg).strip()
             if joined:
                 q_parts.append(f"labels={urllib.parse.quote(joined, safe=',')}")
         if page_token:
@@ -538,7 +591,7 @@ class BloggerMCPServer:
             return err, True
         assert data is not None
         items = [_compact_post(p, include_body=include_body, blog_id=blog_id) for p in (data.get("items") or [])]
-        out: Dict[str, Any] = {"count": len(items), "posts": items}
+        out: Dict[str, Any] = {"blog_id": blog_id, "count": len(items), "posts": items}
         if data.get("nextPageToken"):
             out["next_page_token"] = data["nextPageToken"]
         return json.dumps(out, indent=2, ensure_ascii=False), False
@@ -564,7 +617,7 @@ class BloggerMCPServer:
         assert data is not None
         raw_items = (data.get("items") or [])[:max_results]
         posts = [_compact_post(p, include_body=include_body, blog_id=blog_id) for p in raw_items]
-        return json.dumps({"query": query, "count": len(posts), "posts": posts}, indent=2, ensure_ascii=False), False
+        return json.dumps({"blog_id": blog_id, "query": query, "count": len(posts), "posts": posts}, indent=2, ensure_ascii=False), False
 
     def tool_get_post(self, args: Dict[str, Any]) -> Tuple[str, bool]:
         blog_id, b_err = self._resolve_blog_id(args)
@@ -597,7 +650,8 @@ class BloggerMCPServer:
             return b_err, True
 
         title = str(args["title"])
-        html_content = str(args["html_content"])
+        content_format = _resolve_content_format(args, default="html")
+        final_html = _prepare_html_body(str(args["html_content"]), content_format)
         labels = args.get("labels")
         is_draft = bool(args.get("is_draft", True))
         publish_date_iso = str(args.get("publish_date_iso", "")).strip()
@@ -605,7 +659,7 @@ class BloggerMCPServer:
         reader_comments = args.get("reader_comments")
         dry_run = bool(args.get("dry_run", False))
 
-        body: Dict[str, Any] = {"kind": "blogger#post", "title": title, "content": html_content}
+        body: Dict[str, Any] = {"kind": "blogger#post", "title": title, "content": final_html}
         if labels is not None:
             body["labels"] = labels
         if custom_meta_data is not None:
@@ -622,14 +676,16 @@ class BloggerMCPServer:
                 "action": "create_post",
                 "method": "POST",
                 "endpoint": endpoint,
+                "content_format": content_format,
                 "will_schedule_for": publish_date_iso or None,
                 "effective_status": "SCHEDULED" if publish_date_iso else ("DRAFT" if is_draft else "LIVE"),
                 "payload_summary": {
                     "title": title,
-                    "content_length": len(html_content),
+                    "content_length": len(final_html),
                     "labels": labels or [],
                     "is_draft": is_draft,
                 },
+                "rendered_html_preview": final_html[:800],
             }
             return json.dumps(preview, indent=2, ensure_ascii=False), False
 
@@ -644,9 +700,7 @@ class BloggerMCPServer:
             pub_path = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}/publish?publishDate={pub_q}"
             sched_post, s_err = self._api("POST", pub_path, context="Schedule created post")
             if s_err:
-                return (
-                    f"Draft created (ID: {post_id}), but scheduling failed: {s_err}"
-                ), True
+                return f"Draft created (ID: {post_id}), but scheduling failed: {s_err}", True
             assert sched_post is not None
             post = sched_post
 
@@ -659,12 +713,13 @@ class BloggerMCPServer:
 
         post_id = str(args["post_id"]).strip()
         dry_run = bool(args.get("dry_run", False))
+        content_format = _resolve_content_format(args, default="html")
 
         patch_body: Dict[str, Any] = {}
         if "title" in args:
             patch_body["title"] = args["title"]
         if "html_content" in args:
-            patch_body["content"] = args["html_content"]
+            patch_body["content"] = _prepare_html_body(str(args["html_content"]), content_format)
         if "labels" in args:
             patch_body["labels"] = args["labels"]
         if "published" in args:
@@ -683,15 +738,19 @@ class BloggerMCPServer:
                 k: (f"<{len(v)} chars>" if k == "content" and isinstance(v, str) else v)
                 for k, v in patch_body.items()
             }
-            return json.dumps({
+            out_preview: Dict[str, Any] = {
                 "dry_run": True,
                 "action": "update_post",
                 "method": "PATCH",
                 "endpoint": endpoint,
                 "post_id": post_id,
+                "content_format": content_format,
                 "patched_fields_only": summary_fields,
                 "omitted_fields_preserved": True,
-            }, indent=2, ensure_ascii=False), False
+            }
+            if "content" in patch_body:
+                out_preview["rendered_html_preview"] = str(patch_body["content"])[:800]
+            return json.dumps(out_preview, indent=2, ensure_ascii=False), False
 
         updated, err = self._api("PATCH", endpoint, payload=patch_body, context=f"Update post {post_id}")
         if err:
@@ -784,6 +843,163 @@ class BloggerMCPServer:
         if err:
             return err, True
         return json.dumps({"deleted": True, "post_id": post_id, "moved_to_trash": use_trash}, indent=2), False
+
+    # -------------------------------------------------------------------------
+    # Content Engineering, SEO Linter, Image Bridge, Backup & Safe Bulk Tools
+    # -------------------------------------------------------------------------
+
+    def tool_preview_formatted_html(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        raw = str(args["content"])
+        fmt = _resolve_content_format(args, default="markdown")
+        sanitize = bool(args.get("sanitize", True))
+        if fmt == "markdown":
+            rendered = markdown_to_blogger_html(raw, sanitize=sanitize)
+        else:
+            rendered = sanitize_blogger_html(raw) if sanitize else raw
+
+        out: Dict[str, Any] = {
+            "input_format": fmt,
+            "sanitized": sanitize,
+            "html_length": len(rendered),
+            "html_content": rendered,
+        }
+        if bool(args.get("include_seo_audit", True)):
+            out["seo_audit"] = audit_post_html_content(rendered)
+        return json.dumps(out, indent=2, ensure_ascii=False), False
+
+    def tool_audit_post_html(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        raw_html = args.get("html_content")
+        post_id = str(args.get("post_id", "")).strip()
+        title = str(args.get("title", "")).strip()
+        meta_desc = str(args.get("custom_meta_data", "")).strip()
+
+        if raw_html is not None and str(raw_html).strip():
+            fmt = _resolve_content_format(args, default="html")
+            html_to_check = _prepare_html_body(str(raw_html), fmt)
+        elif post_id:
+            blog_id, b_err = self._resolve_blog_id(args)
+            if b_err:
+                return b_err, True
+            post, err = self._api(
+                "GET",
+                f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}?view=ADMIN",
+                context=f"Fetch post {post_id} for SEO audit",
+            )
+            if err:
+                return err, True
+            assert post is not None
+            html_to_check = str(post.get("content", ""))
+            title = title or str(post.get("title", ""))
+            meta_desc = meta_desc or str(post.get("customMetaData", ""))
+        else:
+            return "Error: Provide either 'html_content' or 'post_id' to audit.", True
+
+        report = audit_post_html_content(html_to_check, title=title, custom_meta_data=meta_desc)
+        if post_id:
+            report["post_id"] = post_id
+        return json.dumps(report, indent=2, ensure_ascii=False), False
+
+    def tool_upload_image_asset(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        return upload_via_pluggable_bridge(
+            cfg=self.cfg,
+            strip_image_fn=strip_image_metadata,
+            clean_svg_fn=clean_svg_code,
+            image_path=str(args.get("image_path", "")),
+            image_base64=str(args.get("image_base64", "")),
+            filename=str(args.get("filename", "")),
+            provider=str(args.get("provider", "auto")),
+            alt_text=str(args.get("alt_text", "")),
+            delete_after_upload=bool(args.get("delete_after_upload", False)),
+            max_retries=self.max_retries,
+            base_delay=self.base_delay,
+            sleep_fn=self.sleep_fn,
+        )
+
+    def tool_export_post_to_markdown(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        post_id = str(args["post_id"]).strip()
+        post, err = self._api(
+            "GET",
+            f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}?view=ADMIN",
+            context=f"Export post {post_id}",
+        )
+        if err:
+            return err, True
+        assert post is not None
+
+        md_doc = format_post_as_markdown_with_frontmatter(post, blog_id=blog_id)
+        output_dir_raw = str(args.get("output_dir", "")).strip()
+        if not output_dir_raw:
+            return md_doc, False
+
+        try:
+            out_dir = safe_resolve_output_dir(output_dir_raw, allowed_root=str(self.cfg.get("backup_root", "")))
+        except PathSecurityError as sec_err:
+            return f"Security Error: {sec_err}", True
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fname = safe_post_filename(post, ext=".md")
+        dest = (out_dir / fname).resolve()
+        dest.relative_to(out_dir)
+        dest.write_text(md_doc, encoding="utf-8")
+
+        return json.dumps({
+            "exported": True,
+            "post_id": post_id,
+            "blog_id": blog_id,
+            "saved_path": str(dest),
+            "bytes": len(md_doc.encode("utf-8")),
+            "preview": md_doc[:600],
+        }, indent=2, ensure_ascii=False), False
+
+    def tool_backup_blog(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        return run_backup_blog(
+            blog_id=blog_id,
+            api_fn=lambda m, p, pl, ctx: self._api(m, p, payload=pl, context=ctx),
+            output_dir_raw=str(args["output_dir"]),
+            allowed_root=str(self.cfg.get("backup_root", "")),
+            status_filter=str(args.get("status", "all")),
+            export_format=str(args.get("format", "markdown")),
+            max_posts=int(args.get("max_posts", 200)),
+            page_delay_seconds=0.1,
+            sleep_fn=self.sleep_fn,
+        )
+
+    def tool_bulk_manage_labels(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        return run_bulk_manage_labels(
+            blog_id=blog_id,
+            api_fn=lambda m, p, pl, ctx: self._api(m, p, payload=pl, context=ctx),
+            filter_label=str(args.get("filter_label", "")),
+            status_filter=str(args.get("status", "all")),
+            add_labels=args.get("add_labels"),
+            remove_labels=args.get("remove_labels"),
+            max_posts=int(args.get("max_posts", 20)),
+            dry_run=bool(args.get("dry_run", True)),
+        )
+
+    def tool_bulk_find_replace(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        return run_bulk_find_replace(
+            blog_id=blog_id,
+            api_fn=lambda m, p, pl, ctx: self._api(m, p, payload=pl, context=ctx),
+            find_pattern=str(args["find"]),
+            replace_with=str(args["replace"]),
+            is_regex=bool(args.get("is_regex", False)),
+            status_filter=str(args.get("status", "all")),
+            filter_label=str(args.get("filter_label", "")),
+            max_posts=int(args.get("max_posts", 20)),
+            dry_run=bool(args.get("dry_run", True)),
+        )
 
     # -------------------------------------------------------------------------
     # Backward-Compatible Post Tools (Preserves Existing Workflows 100%)
@@ -919,7 +1135,7 @@ class BloggerMCPServer:
             return err, True
         assert data is not None
         pages = [_compact_page(pg, include_body=include_body, blog_id=blog_id) for pg in (data.get("items") or [])]
-        out: Dict[str, Any] = {"count": len(pages), "pages": pages}
+        out: Dict[str, Any] = {"blog_id": blog_id, "count": len(pages), "pages": pages}
         if data.get("nextPageToken"):
             out["next_page_token"] = data["nextPageToken"]
         return json.dumps(out, indent=2, ensure_ascii=False), False
@@ -1058,10 +1274,7 @@ class BloggerMCPServer:
         if b_err:
             return b_err, True
         status_opt = str(args.get("status", "all")).lower()
-        if status_opt == "all":
-            sq = "status=LIVE&status=DRAFT&status=SCHEDULED"
-        else:
-            sq = f"status={status_opt.upper()}"
+        sq = "status=LIVE&status=DRAFT&status=SCHEDULED" if status_opt == "all" else f"status={status_opt.upper()}"
 
         items, err = self._fetch_all_blogger_posts(blog_id=blog_id, status_query=sq, fetch_bodies=False, max_pages=10)
         if err:
@@ -1076,6 +1289,7 @@ class BloggerMCPServer:
 
         ranked = [{"label": k, "post_count": v} for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))]
         return json.dumps({
+            "blog_id": blog_id,
             "posts_scanned": len(items),
             "unique_labels_count": len(ranked),
             "labels": ranked,
@@ -1117,7 +1331,7 @@ class BloggerMCPServer:
                 "text": plain,
             })
 
-        out: Dict[str, Any] = {"count": len(comments), "comments": comments}
+        out: Dict[str, Any] = {"blog_id": blog_id, "count": len(comments), "comments": comments}
         if data.get("nextPageToken"):
             out["next_page_token"] = data["nextPageToken"]
         return json.dumps(out, indent=2, ensure_ascii=False), False
@@ -1127,11 +1341,11 @@ class BloggerMCPServer:
     # -------------------------------------------------------------------------
 
     def _upload_bytes_to_github(self, raw_bytes: bytes, safe_name: str, commit_msg: str) -> Tuple[str, bool]:
-        gh_token = self.cfg["github_token"]
-        gh_repo = self.cfg["github_repo"]
-        gh_branch = self.cfg["github_branch"]
+        gh_token = self.cfg.get("image_github_token") or self.cfg["github_token"]
+        gh_repo = self.cfg.get("image_github_repo") or self.cfg["github_repo"]
+        gh_branch = self.cfg.get("image_github_branch") or self.cfg["github_branch"]
         if not gh_token or not gh_repo:
-            return "Error: GITHUB_TOKEN and GITHUB_REPO environment variables must be configured.", True
+            return "Error: GITHUB_TOKEN and GITHUB_REPO (or IMAGE_GITHUB_TOKEN / IMAGE_GITHUB_REPO) must be configured.", True
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         remote_path = f"images/{timestamp}_{safe_name}"
@@ -1470,7 +1684,7 @@ class BloggerMCPServer:
         return f"Post ID {post_id} recorded as shared (total shared: {len(shared)}).{cleanup_note}", False
 
     # -------------------------------------------------------------------------
-    # JSON-RPC 2.0 Dispatcher
+    # JSON-RPC 2.0 Dispatcher (Tools + Resources + Resource Templates + Prompts)
     # -------------------------------------------------------------------------
 
     def handle_jsonrpc(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1489,7 +1703,7 @@ class BloggerMCPServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": ver,
-                    "capabilities": {"tools": {}, "resources": {}},
+                    "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                     "serverInfo": {"name": "msa-blogger-mcp", "version": __version__},
                 },
             }
@@ -1498,22 +1712,33 @@ class BloggerMCPServer:
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
         if method == "resources/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}}
+            self._reload_cfg()
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": build_resources_list(self.cfg)}}
+        if method == "resources/templates/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resourceTemplates": RESOURCE_TEMPLATES}}
         if method == "resources/read":
-            uri = params.get("uri", "")
-            if uri == "blogger://memory":
-                self._reload_cfg()
-                text, _ = self.tool_read_blog_memory({})
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]
-                    },
-                }
-            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown resource: {uri}"}}
+            self._reload_cfg()
+            uri = str(params.get("uri", ""))
+            res_payload, err_obj = read_mcp_resource(
+                uri=uri,
+                cfg=self.cfg,
+                resolve_blog_id_fn=self._resolve_blog_id,
+                read_memory_fn=lambda: self.tool_read_blog_memory({})[0],
+                api_fn=lambda m, p, pl, ctx: self._api(m, p, payload=pl, context=ctx),
+                fetch_all_posts_fn=self._fetch_all_blogger_posts,
+            )
+            if err_obj is not None:
+                return {"jsonrpc": "2.0", "id": req_id, "error": err_obj}
+            return {"jsonrpc": "2.0", "id": req_id, "result": res_payload}
         if method == "prompts/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": PROMPTS}}
+        if method == "prompts/get":
+            p_name = str(params.get("name", ""))
+            p_args = params.get("arguments")
+            prompt_res, p_err = get_mcp_prompt(p_name, p_args)
+            if p_err is not None:
+                return {"jsonrpc": "2.0", "id": req_id, "error": p_err}
+            return {"jsonrpc": "2.0", "id": req_id, "result": prompt_res}
         if method == "tools/call":
             name = str(params.get("name", ""))
             raw_args = params.get("arguments")
@@ -1557,18 +1782,18 @@ TOOLS: List[Dict[str, Any]] = [
     # --- Blog Discovery ---
     {
         "name": "list_blogs",
-        "description": "Discover all Google Blogger blogs accessible by the authenticated user, returning numeric blog_id, name, URL, and post/page counts.",
+        "description": "Discover all Google Blogger blogs accessible by the authenticated user, returning numeric blog_id, name, URL, post/page counts, and configured aliases.",
         "annotations": _ann("List Blogger Blogs", read_only=True, idempotent=True),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "get_blog_info",
-        "description": "Fetch metadata for a Blogger blog (blog_id, name, description, URL, post/page counts, locale) by configured BLOGGER_BLOG_ID, explicit blog_id, or blog_url.",
+        "description": "Fetch metadata for a Blogger blog (blog_id, name, description, URL, post/page counts, locale) by configured BLOGGER_BLOG_ID, explicit blog_id/alias, or blog_url.",
         "annotations": _ann("Get Blog Info", read_only=True, idempotent=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blogger Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blogger Blog ID or configured alias."},
                 "blog_url": {"type": "string", "description": "Optional public blog URL (e.g. 'https://example.blogspot.com') to look up by URL."},
             },
             "additionalProperties": False,
@@ -1582,13 +1807,8 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
-                "status": {
-                    "type": "string",
-                    "enum": ["all", "live", "draft", "scheduled"],
-                    "default": "all",
-                    "description": "Filter posts by publishing status.",
-                },
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
+                "status": {"type": "string", "enum": ["all", "live", "draft", "scheduled"], "default": "all", "description": "Filter posts by publishing status."},
                 "labels": {"type": "string", "description": "Optional comma-separated label filter (e.g. 'AutoCAD,Tutorial')."},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum posts per page (1-50)."},
                 "page_token": {"type": "string", "description": "Pagination token returned as next_page_token from a previous call."},
@@ -1605,7 +1825,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "query": {"type": "string", "minLength": 1, "description": "Search query string."},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum posts to return (1-50)."},
                 "order_by": {"type": "string", "enum": ["published", "updated"], "default": "published", "description": "Sort order."},
@@ -1622,7 +1842,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "post_id": {"type": "string", "description": "Numeric Blogger Post ID."},
                 "path": {"type": "string", "description": "Post URL path (alternative to post_id, e.g. '/2026/12/my-post.html')."},
                 "include_body": {"type": "boolean", "default": True, "description": "Include full HTML content."},
@@ -1633,28 +1853,22 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "create_post",
-        "description": "Create a new Blogger post safely. Defaults to is_draft=true so unfinished articles are never published accidentally unless is_draft=false or publish_date_iso is passed. Supports dry_run=true.",
+        "description": "Create a new Blogger post safely (defaults to is_draft=true). Supports contentFormat='html'|'markdown' (auto-converts Markdown tables, code blocks, TOC heading IDs & sanitizes HTML) and dry_run=true.",
         "annotations": _ann("Create Post", read_only=False, destructive=False, idempotent=False),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "title": {"type": "string", "minLength": 1, "description": "Post title."},
-                "html_content": {"type": "string", "minLength": 1, "description": "Full HTML body of the post."},
+                "html_content": {"type": "string", "minLength": 1, "description": "Post body (raw HTML or Markdown when contentFormat='markdown')."},
+                "content_format": {"type": "string", "enum": ["html", "markdown"], "default": "html", "description": "Body format: 'html' (default) or 'markdown'."},
+                "contentFormat": {"type": "string", "enum": ["html", "markdown"], "description": "CamelCase alias for content_format ('html' or 'markdown')."},
                 "labels": {"type": "array", "items": {"type": "string"}, "description": "Optional array of post labels/tags."},
                 "is_draft": {"type": "boolean", "default": True, "description": "Save safely as DRAFT (default: true). Set false only to publish live immediately."},
-                "publish_date_iso": {
-                    "type": "string",
-                    "format": "date-time",
-                    "description": "Optional RFC 3339 / ISO-8601 timestamp (e.g. '2026-12-15T10:00:00+06:00') to schedule the post.",
-                },
+                "publish_date_iso": {"type": "string", "format": "date-time", "description": "Optional RFC 3339 / ISO-8601 timestamp to schedule the post."},
                 "custom_meta_data": {"type": "string", "maxLength": 150, "description": "Optional SEO Search Description (up to 150 chars)."},
-                "reader_comments": {
-                    "type": "string",
-                    "enum": ["ALLOW", "DONT_ALLOW_SHOW_EXISTING", "DONT_ALLOW_HIDE_EXISTING"],
-                    "description": "Optional comment policy.",
-                },
-                "dry_run": {"type": "boolean", "default": False, "description": "Preview the API payload without creating a post."},
+                "reader_comments": {"type": "string", "enum": ["ALLOW", "DONT_ALLOW_SHOW_EXISTING", "DONT_ALLOW_HIDE_EXISTING"], "description": "Optional comment policy."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview the rendered HTML & API payload without creating a post."},
             },
             "required": ["title", "html_content"],
             "additionalProperties": False,
@@ -1662,23 +1876,21 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "update_post",
-        "description": "Safely patch an existing Blogger post via partial PATCH so omitted fields (title, html_content, labels, published, custom_meta_data) are never wiped. Supports dry_run=true.",
+        "description": "Safely patch an existing Blogger post via partial PATCH so omitted fields are never wiped. Supports contentFormat='html'|'markdown' and dry_run=true.",
         "annotations": _ann("Update Post (Partial Patch)", read_only=False, destructive=False, idempotent=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "post_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Post ID to update."},
                 "title": {"type": "string", "minLength": 1, "description": "Updated post title (omit to keep current title)."},
-                "html_content": {"type": "string", "minLength": 1, "description": "Updated HTML body (omit to keep current HTML)."},
+                "html_content": {"type": "string", "minLength": 1, "description": "Updated body (HTML or Markdown when contentFormat='markdown')."},
+                "content_format": {"type": "string", "enum": ["html", "markdown"], "default": "html", "description": "Body format: 'html' (default) or 'markdown'."},
+                "contentFormat": {"type": "string", "enum": ["html", "markdown"], "description": "CamelCase alias for content_format."},
                 "labels": {"type": "array", "items": {"type": "string"}, "description": "Updated label list (omit to keep current labels)."},
                 "published": {"type": "string", "format": "date-time", "description": "Updated RFC 3339 / ISO-8601 timestamp."},
                 "custom_meta_data": {"type": "string", "maxLength": 150, "description": "Updated SEO Search Description."},
-                "reader_comments": {
-                    "type": "string",
-                    "enum": ["ALLOW", "DONT_ALLOW_SHOW_EXISTING", "DONT_ALLOW_HIDE_EXISTING"],
-                    "description": "Updated comment policy.",
-                },
+                "reader_comments": {"type": "string", "enum": ["ALLOW", "DONT_ALLOW_SHOW_EXISTING", "DONT_ALLOW_HIDE_EXISTING"], "description": "Updated comment policy."},
                 "dry_run": {"type": "boolean", "default": False, "description": "Preview which fields would be patched without modifying Blogger."},
             },
             "required": ["post_id"],
@@ -1692,13 +1904,9 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "post_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Post ID."},
-                "publish_date_iso": {
-                    "type": "string",
-                    "format": "date-time",
-                    "description": "Optional future RFC 3339 / ISO-8601 timestamp to schedule instead of publishing immediately.",
-                },
+                "publish_date_iso": {"type": "string", "format": "date-time", "description": "Optional future RFC 3339 / ISO-8601 timestamp to schedule."},
                 "dry_run": {"type": "boolean", "default": False, "description": "Preview publish action without calling the API."},
             },
             "required": ["post_id"],
@@ -1712,7 +1920,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "post_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Post ID."},
                 "dry_run": {"type": "boolean", "default": False, "description": "Preview revert action without calling the API."},
             },
@@ -1727,13 +1935,136 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "post_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Post ID to delete."},
                 "use_trash": {"type": "boolean", "default": False, "description": "Move post to Blogger trash instead of permanent deletion."},
                 "confirm": {"type": "boolean", "default": False, "description": "Must be set to true to execute deletion."},
                 "dry_run": {"type": "boolean", "default": False, "description": "Preview delete request without deleting anything."},
             },
             "required": ["post_id"],
+            "additionalProperties": False,
+        },
+    },
+    # --- Content Engineering Superpowers ---
+    {
+        "name": "preview_formatted_html",
+        "description": "Convert Markdown (or sanitize raw HTML) into Blogger-safe HTML with responsive scroll tables, escaped code blocks, TOC heading IDs, and an instant SEO lint score without calling Blogger.",
+        "annotations": _ann("Preview Formatted Blogger HTML", read_only=True, idempotent=True, open_world=False),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "minLength": 1, "description": "Markdown or HTML source text to convert and sanitize."},
+                "content_format": {"type": "string", "enum": ["markdown", "html"], "default": "markdown", "description": "Input format ('markdown' or 'html')."},
+                "contentFormat": {"type": "string", "enum": ["markdown", "html"], "description": "CamelCase alias for content_format."},
+                "sanitize": {"type": "boolean", "default": True, "description": "Strip unsafe <script>/handlers/broken tags (default: true)."},
+                "include_seo_audit": {"type": "boolean", "default": True, "description": "Include SEO & formatting audit report."},
+            },
+            "required": ["content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "audit_post_html",
+        "description": "Pre-publish SEO & Blogger formatting linter. Inspects raw HTML (or an existing post_id) for heading hierarchy (H1/skipped levels), missing img alt text, http:// or empty links, reading time/word count, meta summary length, and unscoped inline <style> theme conflicts.",
+        "annotations": _ann("Audit Post HTML & SEO", read_only=True, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias (used with post_id)."},
+                "post_id": {"type": "string", "description": "Optional numeric Blogger Post ID to fetch and audit."},
+                "html_content": {"type": "string", "description": "Optional raw HTML (or Markdown) body to audit directly."},
+                "content_format": {"type": "string", "enum": ["html", "markdown"], "default": "html", "description": "Format of html_content."},
+                "title": {"type": "string", "description": "Optional post title context."},
+                "custom_meta_data": {"type": "string", "description": "Optional Search Description to validate against Blogger's 150-char limit."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "upload_image_asset",
+        "description": "Optional pluggable image upload bridge (since Blogger API v3 lacks native media upload). Supports Provider A: GitHub + jsDelivr CDN (IMAGE_GITHUB_REPO / IMAGE_GITHUB_TOKEN) and Provider B: ImgBB (IMGBB_API_KEY), with automatic EXIF/C2PA metadata stripping.",
+        "annotations": _ann("Upload Image Asset (GitHub CDN / ImgBB)", read_only=False, destructive=False, idempotent=False),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "image_path": {"type": "string", "description": "Local file path to PNG, JPEG, WebP, GIF, or SVG."},
+                "image_base64": {"type": "string", "description": "Alternative base64-encoded image bytes."},
+                "filename": {"type": "string", "description": "Optional target filename (e.g. 'architecture-diagram.png')."},
+                "provider": {"type": "string", "enum": ["auto", "github", "imgbb"], "default": "auto", "description": "Upload backend ('auto', 'github', or 'imgbb')."},
+                "alt_text": {"type": "string", "description": "Optional alt text for the returned ready-to-paste <img> HTML snippet."},
+                "delete_after_upload": {"type": "boolean", "default": False, "description": "Delete local source file after successful upload (default: false)."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    # --- Power-User Backup & Safe Bulk Operations ---
+    {
+        "name": "export_post_to_markdown",
+        "description": "Export a Blogger post with YAML frontmatter (title, post_id, blog_id, status, date, url, labels) and clean Markdown body. Writes to output_dir if provided, or returns Markdown text.",
+        "annotations": _ann("Export Post to Markdown", read_only=False, destructive=False, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
+                "post_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Post ID to export."},
+                "output_dir": {"type": "string", "description": "Optional local directory to write <date>-<slug>-<id>.md safely."},
+            },
+            "required": ["post_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "backup_blog",
+        "description": "Paginate safely through Blogger posts and export a structured local backup (individual Markdown or JSON files plus backup-index.json) with path-traversal protection.",
+        "annotations": _ann("Backup Blog Locally", read_only=False, destructive=False, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
+                "output_dir": {"type": "string", "minLength": 1, "description": "Target local backup directory."},
+                "status": {"type": "string", "enum": ["all", "live", "draft", "scheduled"], "default": "all", "description": "Post statuses to include."},
+                "format": {"type": "string", "enum": ["markdown", "json"], "default": "markdown", "description": "Export file format."},
+                "max_posts": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200, "description": "Maximum posts to export (1-500)."},
+            },
+            "required": ["output_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bulk_manage_labels",
+        "description": "Batch-add or remove labels across matching posts. Defaults strictly to dry_run=true so label changes are previewed before patching.",
+        "annotations": _ann("Bulk Manage Labels", read_only=False, destructive=False, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
+                "filter_label": {"type": "string", "description": "Optional existing label filter."},
+                "status": {"type": "string", "enum": ["all", "live", "draft", "scheduled"], "default": "all", "description": "Filter by post status."},
+                "add_labels": {"type": "array", "items": {"type": "string"}, "description": "Labels to add to matching posts."},
+                "remove_labels": {"type": "array", "items": {"type": "string"}, "description": "Labels to remove from matching posts."},
+                "max_posts": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Capped limit of posts per call (1-50)."},
+                "dry_run": {"type": "boolean", "default": True, "description": "Preview label diffs without modifying Blogger (default: true)."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bulk_find_replace",
+        "description": "Safely preview or apply find-and-replace diffs (literal or regex) across Blogger post bodies (e.g. migrating old URLs or fixing typos). Defaults strictly to dry_run=true.",
+        "annotations": _ann("Bulk Find & Replace", read_only=False, destructive=False, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
+                "find": {"type": "string", "minLength": 1, "description": "Literal string or regular expression to find."},
+                "replace": {"type": "string", "description": "Replacement text."},
+                "is_regex": {"type": "boolean", "default": False, "description": "Treat 'find' as a regular expression (default: false)."},
+                "status": {"type": "string", "enum": ["all", "live", "draft", "scheduled"], "default": "all", "description": "Filter by post status."},
+                "filter_label": {"type": "string", "description": "Optional label filter."},
+                "max_posts": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Capped limit of posts scanned per call (1-50)."},
+                "dry_run": {"type": "boolean", "default": True, "description": "Preview exact snippet diffs before patching (default: true)."},
+            },
+            "required": ["find", "replace"],
             "additionalProperties": False,
         },
     },
@@ -1745,7 +2076,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "status": {"type": "string", "enum": ["all", "live", "draft"], "default": "all", "description": "Filter pages by status."},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Maximum pages to return."},
                 "page_token": {"type": "string", "description": "Pagination token."},
@@ -1761,7 +2092,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "page_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Page ID."},
                 "include_body": {"type": "boolean", "default": True, "description": "Include full HTML content."},
             },
@@ -1776,7 +2107,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "title": {"type": "string", "minLength": 1, "description": "Static page title."},
                 "html_content": {"type": "string", "minLength": 1, "description": "Full HTML body of the page."},
                 "is_draft": {"type": "boolean", "default": True, "description": "Save safely as DRAFT (default: true)."},
@@ -1793,7 +2124,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "page_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Page ID."},
                 "title": {"type": "string", "minLength": 1, "description": "Updated page title (omit to keep current)."},
                 "html_content": {"type": "string", "minLength": 1, "description": "Updated HTML body (omit to keep current)."},
@@ -1812,7 +2143,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "page_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Page ID to delete."},
                 "use_trash": {"type": "boolean", "default": False, "description": "Move page to Blogger trash instead of permanent deletion."},
                 "confirm": {"type": "boolean", "default": False, "description": "Must be set to true to execute deletion."},
@@ -1830,7 +2161,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "status": {"type": "string", "enum": ["all", "live", "draft", "scheduled"], "default": "all", "description": "Post statuses to scan."},
             },
             "additionalProperties": False,
@@ -1843,7 +2174,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "post_id": {"type": "string", "description": "Optional numeric Post ID (omit to list blog-wide comments)."},
                 "status": {"type": "string", "enum": ["live", "pending", "spam", "emptied"], "default": "live", "description": "Comment moderation status."},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Maximum comments to return."},
@@ -1860,7 +2191,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "title": {"type": "string", "minLength": 1, "description": "Post title."},
                 "html_content": {"type": "string", "minLength": 1, "description": "Complete HTML body of the post."},
                 "labels": {"type": "array", "items": {"type": "string"}, "description": "Optional list of Blogger labels/tags."},
@@ -1878,7 +2209,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "post_id": {"type": "string", "minLength": 1, "description": "Blogger numeric Post ID."},
                 "publish_date_iso": {"type": "string", "format": "date-time", "description": "RFC 3339 ISO-8601 schedule timestamp."},
             },
@@ -1893,7 +2224,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5, "description": "Maximum number of posts to return."},
             },
             "additionalProperties": False,
@@ -1963,7 +2294,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50, "description": "Maximum unshared posts to return (1-100)."},
                 "status_filter": {"type": "string", "enum": ["ALL", "LIVE", "SCHEDULED"], "default": "ALL", "description": "Filter by post status."},
             },
@@ -1977,7 +2308,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID or configured alias."},
                 "urls": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}, "description": "List of URLs to audit."},
             },
             "required": ["urls"],
@@ -2017,15 +2348,6 @@ TOOLS: List[Dict[str, Any]] = [
     },
 ]
 
-RESOURCES = [
-    {
-        "uri": "blogger://memory",
-        "name": "Blogger Master Memory",
-        "description": "Persistent blog guidelines, HTML/CSS templates, automation rules, and post log",
-        "mimeType": "text/markdown",
-    }
-]
-
 
 def _send_stdio(obj: Dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
@@ -2051,7 +2373,11 @@ def serve_stdio() -> None:
 def serve_http(host: str, port: int, api_key: str = "") -> None:
     """Serve MCP over Streamable HTTP (POST /mcp) and Legacy SSE (GET /sse + POST /messages) simultaneously."""
     srv = BloggerMCPServer()
-    required_key = api_key.strip() or str(srv.cfg.get("mcp_api_key", "")).strip()
+    required_key = (
+        api_key.strip()
+        or str(srv.cfg.get("mcp_http_auth_token", "")).strip()
+        or str(srv.cfg.get("mcp_api_key", "")).strip()
+    )
     sse_sessions: Dict[str, "queue.Queue[Optional[Dict[str, Any]]]"] = {}
     sse_lock = threading.Lock()
 
@@ -2074,7 +2400,7 @@ def serve_http(host: str, port: int, api_key: str = "") -> None:
             xkey = self.headers.get("X-API-Key", "")
             if auth == f"Bearer {required_key}" or xkey == required_key:
                 return True
-            self._write_json(401, {"error": "Unauthorized. Provide Authorization: Bearer <MCP_API_KEY>."})
+            self._write_json(401, {"error": "Unauthorized. Provide Authorization: Bearer <MCP_HTTP_AUTH_TOKEN>."})
             return False
 
         def _write_json(self, code: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
@@ -2115,7 +2441,8 @@ def serve_http(host: str, port: int, api_key: str = "") -> None:
                         "health": "/health",
                     },
                     "tools": len(TOOLS),
-                    "resources": len(RESOURCES),
+                    "prompts": len(PROMPTS),
+                    "resource_templates": len(RESOURCE_TEMPLATES),
                 })
                 return
 
@@ -2236,7 +2563,6 @@ def serve_http(host: str, port: int, api_key: str = "") -> None:
 def main(argv: Optional[List[str]] = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
-    # Route `msa-blogger-mcp auth ...` subcommand directly to the 2-minute OAuth setup wizard
     if raw_argv and raw_argv[0] == "auth":
         auth_cli_main(raw_argv[1:], prog="msa-blogger-mcp auth")
         return
@@ -2268,7 +2594,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument(
         "--host",
         default=os.getenv("HOST", "127.0.0.1"),
-        help="Bind host for http/sse transport (default: 127.0.0.1).",
+        help="Bind host for http/sse transport (default: 127.0.0.1 for localhost safety).",
     )
     parser.add_argument(
         "--port",
@@ -2279,7 +2605,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument(
         "--api-key",
         default="",
-        help="Optional Bearer API key for http/sse transport (or set MCP_API_KEY env var).",
+        help="Optional Bearer token for http/sse transport (or set MCP_HTTP_AUTH_TOKEN / MCP_API_KEY).",
     )
     args = parser.parse_args(raw_argv)
 

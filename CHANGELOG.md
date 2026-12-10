@@ -4,6 +4,26 @@ All notable changes to **msa-blogger-mcp** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-10
+
+### Added
+- **Smart Markdown-to-Blogger-HTML Pipeline:**
+  - `contentFormat: "html" | "markdown"` (`content_format`) support in `create_post` and `update_post` (responsive horizontal-scroll tables, HTML-escaped code blocks, deterministic TOC heading IDs, and Blogger HTML sanitization).
+  - Standalone `preview_formatted_html` tool with instant SEO health report.
+- **Pre-Publish SEO & Blogger Theme Conflict Linter (`audit_post_html`):**
+  - Checks raw HTML or live `post_id` for duplicate/body `<h1>` tags, skipped heading levels, missing `<img>` `alt` attributes, unsecured `http://` or empty links, reading time/word count, 140-149 char Search Description suggestions, and unscoped inline `<style>` global selectors (`p`, `li`, `body`, etc.).
+- **Optional Pluggable Image Upload Bridge (`upload_image_asset`):**
+  - Supports Provider A: GitHub + jsDelivr CDN (`IMAGE_GITHUB_REPO`, `IMAGE_GITHUB_TOKEN`, `IMAGE_GITHUB_BRANCH`) and Provider B: ImgBB (`IMGBB_API_KEY`) with local EXIF/C2PA metadata stripping and graceful setup instructions when unconfigured.
+- **Native MCP Resources & MCP Prompts:**
+  - MCP Resources & Templates: `blogger://blogs`, `blogger://blog/{blogId}/recent-posts`, `blogger://blog/{blogId}/labels`, and `blogger://memory`.
+  - MCP Prompts: `draft_seo_article`, `audit_and_optimize_post`, and `content_gap_planner`.
+- **Multi-Blog Aliases, Local Markdown/JSON Backups & Safe Bulk Operations:**
+  - Multi-blog alias resolution via `BLOGGER_BLOG_ALIASES` (JSON or `alias=blogId` pairs) or `aliases.json`.
+  - `export_post_to_markdown` (YAML frontmatter + Markdown) and `backup_blog` (paginated Markdown/JSON export + `backup-index.json` with path-traversal protection).
+  - Dry-run-first bulk tools: `bulk_manage_labels` and `bulk_find_replace` (`dry_run: true` by default with snippet/label diffs).
+- **Production Deployment, OIDC Trusted Publishing & Launch Kit:**
+  - `MCP_HTTP_AUTH_TOKEN` Bearer auth support on localhost-default Streamable HTTP (`/mcp`), non-root multi-stage `Dockerfile` (`USER mcpuser`) + `.dockerignore`, Dependabot config, OIDC Trusted Publishing + provenance workflows in `release.yml`, and `LAUNCH_KIT.md` (excluded from published packages).
+
 ## [1.3.0] - 2026-12-10
 
 ### Added

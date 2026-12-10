@@ -1,0 +1,212 @@
+"""Optional pluggable image upload bridge (GitHub + jsDelivr CDN or ImgBB) for Blogger posts."""
+
+import base64
+import json
+import re
+import time
+import urllib.parse
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional, Tuple
+
+from . import __version__
+from .client import http_request_with_retry
+
+
+def upload_via_pluggable_bridge(
+    cfg: Dict[str, Any],
+    strip_image_fn: Callable[[bytes], bytes],
+    clean_svg_fn: Callable[[str], str],
+    image_path: str = "",
+    image_base64: str = "",
+    filename: str = "",
+    provider: str = "auto",
+    alt_text: str = "",
+    delete_after_upload: bool = False,
+    max_retries: int = 3,
+    base_delay: float = 0.6,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Tuple[str, bool]:
+    """
+    Upload an image asset to the user's configured backend since Blogger API v3 lacks native media upload:
+    - Provider A ('github'): GitHub Repository + jsDelivr CDN (IMAGE_GITHUB_REPO, IMAGE_GITHUB_TOKEN, IMAGE_GITHUB_BRANCH)
+    - Provider B ('imgbb'): ImgBB API (IMGBB_API_KEY)
+    Never crashes startup when unconfigured; returns clear setup instructions instead.
+    """
+    gh_repo = str(cfg.get("image_github_repo") or cfg.get("github_repo") or "").strip()
+    gh_token = str(cfg.get("image_github_token") or cfg.get("github_token") or "").strip()
+    gh_branch = str(cfg.get("image_github_branch") or cfg.get("github_branch") or "main").strip() or "main"
+    imgbb_key = str(cfg.get("imgbb_api_key") or "").strip()
+
+    has_github = bool(gh_repo and gh_token)
+    has_imgbb = bool(imgbb_key)
+
+    chosen = (provider or "auto").strip().lower()
+    if chosen == "auto":
+        if has_github:
+            chosen = "github"
+        elif has_imgbb:
+            chosen = "imgbb"
+        else:
+            return (
+                "Image upload bridge is not configured yet (Blogger API v3 does not provide a native image upload endpoint).\n"
+                "Enable one of the two supported providers in your MCP environment or ~/.config/msa-blogger-mcp/.env:\n"
+                "  Option A (Free GitHub + jsDelivr CDN):\n"
+                "    IMAGE_GITHUB_REPO=your-username/blog-images\n"
+                "    IMAGE_GITHUB_TOKEN=your_github_personal_access_token_here\n"
+                "    IMAGE_GITHUB_BRANCH=main\n"
+                "  Option B (ImgBB API):\n"
+                "    IMGBB_API_KEY=your_imgbb_api_key  (from https://api.imgbb.com/)"
+            ), True
+
+    if chosen == "github" and not has_github:
+        return (
+            "Provider 'github' selected, but IMAGE_GITHUB_REPO and IMAGE_GITHUB_TOKEN (or GITHUB_REPO/GITHUB_TOKEN) "
+            "are not set. Configure both environment variables and retry."
+        ), True
+
+    if chosen == "imgbb" and not has_imgbb:
+        return (
+            "Provider 'imgbb' selected, but IMGBB_API_KEY is not set. "
+            "Get a free API key from https://api.imgbb.com/ and set IMGBB_API_KEY in your environment."
+        ), True
+
+    # Load raw bytes from image_path or image_base64
+    src_file: Optional[Path] = None
+    if image_path and image_path.strip():
+        src_file = Path(image_path.strip()).expanduser()
+        if not src_file.is_file():
+            return f"Error: Local image file not found: {image_path}", True
+        raw_bytes = src_file.read_bytes()
+        default_name = src_file.name
+    elif image_base64 and image_base64.strip():
+        b64_txt = image_base64.strip()
+        if "," in b64_txt and b64_txt.lower().startswith("data:"):
+            b64_txt = b64_txt.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(b64_txt, validate=False)
+        except Exception as err:
+            return f"Error: Invalid base64 image payload: {err}", True
+        default_name = "asset.png"
+    else:
+        return "Error: Provide either 'image_path' (local file) or 'image_base64'.", True
+
+    raw_name = (filename or default_name).strip()
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "-", Path(raw_name).name) or "asset.png"
+    is_svg = safe_name.lower().endswith(".svg") or raw_bytes.lstrip().startswith(b"<svg")
+
+    if is_svg:
+        if not safe_name.lower().endswith(".svg"):
+            safe_name += ".svg"
+        clean_bytes = clean_svg_fn(raw_bytes.decode("utf-8", errors="ignore")).encode("utf-8")
+    else:
+        clean_bytes = strip_image_fn(raw_bytes)
+
+    if chosen == "github":
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        remote_path = f"images/{timestamp}_{safe_name}"
+        api_url = f"https://api.github.com/repos/{gh_repo}/contents/{remote_path}"
+        headers = {
+            "Authorization": f"Bearer {gh_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+            "User-Agent": f"msa-blogger-mcp/{__version__}",
+        }
+        payload = json.dumps({
+            "message": f"Upload blog asset: {safe_name}",
+            "content": base64.b64encode(clean_bytes).decode("utf-8"),
+            "branch": gh_branch,
+        }).encode("utf-8")
+
+        status, text, _ = http_request_with_retry(
+            "PUT",
+            api_url,
+            headers=headers,
+            data=payload,
+            max_retries=max_retries,
+            base_delay=base_delay,
+            sleep_fn=sleep_fn,
+        )
+        if status not in (200, 201):
+            return f"GitHub upload failed (HTTP {status}): {text[:300]}", True
+
+        cdn_url = f"https://cdn.jsdelivr.net/gh/{gh_repo}@{gh_branch}/{remote_path}"
+        deleted = _maybe_cleanup_local(src_file, delete_after_upload)
+        result = {
+            "provider": "github_jsdelivr",
+            "url": cdn_url,
+            "filename": safe_name,
+            "bytes": len(clean_bytes),
+            "html_snippet": _build_img_tag(cdn_url, alt_text or safe_name),
+            "local_deleted": deleted,
+        }
+        return json.dumps(result, indent=2, ensure_ascii=False), False
+
+    # Provider B: ImgBB
+    if is_svg:
+        return (
+            "Error: ImgBB only accepts raster images (JPG, PNG, GIF, WebP), not SVG. "
+            "Use the GitHub + jsDelivr provider (IMAGE_GITHUB_REPO / IMAGE_GITHUB_TOKEN) for SVG diagrams, "
+            "or convert the SVG to PNG/JPG first."
+        ), True
+
+    stem = Path(safe_name).stem or "blog-asset"
+    form_body = urllib.parse.urlencode({
+        "key": imgbb_key,
+        "image": base64.b64encode(clean_bytes).decode("utf-8"),
+        "name": stem,
+    }).encode("utf-8")
+
+    status, text, _ = http_request_with_retry(
+        "POST",
+        "https://api.imgbb.com/1/upload",
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": f"msa-blogger-mcp/{__version__}",
+        },
+        data=form_body,
+        max_retries=max_retries,
+        base_delay=base_delay,
+        sleep_fn=sleep_fn,
+    )
+    if status not in (200, 201):
+        return f"ImgBB upload failed (HTTP {status}): {text[:300]}", True
+
+    try:
+        parsed = json.loads(text)
+        data = parsed.get("data") or {}
+        img_url = str(data.get("url") or data.get("display_url") or "")
+    except Exception as err:
+        return f"ImgBB returned invalid JSON: {err}", True
+
+    if not img_url:
+        return f"ImgBB upload response did not include an image URL: {text[:300]}", True
+
+    deleted = _maybe_cleanup_local(src_file, delete_after_upload)
+    result = {
+        "provider": "imgbb",
+        "url": img_url,
+        "display_url": data.get("display_url", img_url),
+        "width": data.get("width"),
+        "height": data.get("height"),
+        "bytes": len(clean_bytes),
+        "html_snippet": _build_img_tag(img_url, alt_text or stem),
+        "local_deleted": deleted,
+    }
+    return json.dumps(result, indent=2, ensure_ascii=False), False
+
+
+def _maybe_cleanup_local(src_file: Optional[Path], delete_after: bool) -> bool:
+    if delete_after and src_file is not None and src_file.is_file():
+        try:
+            src_file.unlink()
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def _build_img_tag(url: str, alt: str) -> str:
+    safe_alt = alt.replace('"', "&quot;")
+    return f'<img src="{url}" alt="{safe_alt}" loading="lazy" style="max-width:100%;height:auto;" />'

@@ -8,7 +8,7 @@ const STORAGE_KEYS = {
   FB_SHARED: "msa_blogger_fb_shared",
 };
 
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 const API_BASE = "https://www.googleapis.com/blogger/v3";
 const RETRYABLE_CODES = new Set([429, 500, 502, 503, 504]);
 
