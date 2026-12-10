@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Test & Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies, lint & run tests
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          ruff check src tests scripts
+          python scripts/lint.py
+          pytest -v
+
+      - name: Build Python wheel/sdist & AntiGem Plugin ZIP
+        run: |
+          python -m build
+          python -c "import pathlib, zipfile; z=zipfile.ZipFile('dist/msa-blogger-mcp.zip','w',zipfile.ZIP_DEFLATED); root=pathlib.Path('antigem-plugin'); [z.write(p, str(p.relative_to(root))) for p in sorted(root.rglob('*')) if p.is_file()]; z.close()"
+
+      - name: Create GitHub Release with artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/msa-blogger-mcp.zip
+
+      # Uncomment below after configuring PyPI Trusted Publishing (OIDC) or PYPI_API_TOKEN secret:
+      # - name: Publish package to PyPI
+      #   uses: pypa/gh-action-pypi-publish@release/v1
+      #   with:
+      #     packages-dir: dist/
+      #     skip-existing: true
+
+      # Uncomment below after adding NPM_TOKEN repository secret:
+      # - name: Publish universal wrapper to npm
+      #   run: |
+      #     npm config set //registry.npmjs.org/:_authToken=${NPM_TOKEN}
+      #     npm publish --access public
+      #   env:
+      #     NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

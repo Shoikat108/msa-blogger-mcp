@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Universal zero-dependency MCP server for Google Blogger automation (stdio, Streamable HTTP & SSE)."""
+"""Production-grade zero-dependency MCP server for Google Blogger API v3 (stdio, Streamable HTTP & SSE)."""
 
 import argparse
 import base64
@@ -13,17 +13,26 @@ import struct
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
+from collections import Counter
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import __version__
-from .config import load_settings
+from .auth_setup import main as auth_cli_main
+from .client import (
+    blogger_api_json,
+    format_google_api_error,
+    http_request_with_retry,
+    log_stderr,
+)
+from .config import load_settings, secure_write_file
+from .validation import ValidationError, validate_tool_Input
+
+BLOGGER_API_BASE = "https://www.googleapis.com/blogger/v3"
 
 
 def strip_image_metadata(data: bytes) -> bytes:
@@ -137,7 +146,7 @@ def clean_svg_code(svg_text: str) -> str:
     return svg_text.strip()
 
 
-def extract_post_media_and_summary(html_content: str) -> Tuple[str, bool, str]:
+def extract_post_media_and_summary(html_content: str, max_chars: int = 600) -> Tuple[str, bool, str]:
     imgs = re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', html_content or "", re.IGNORECASE)
     featured_img = ""
     is_svg = False
@@ -154,7 +163,7 @@ def extract_post_media_and_summary(html_content: str) -> Tuple[str, bool, str]:
     clean = re.sub(r"<(style|script)\b[^>]*>.*?</\1>", " ", html_content or "", flags=re.DOTALL | re.IGNORECASE)
     clean = re.sub(r"<[^>]+>", " ", clean)
     clean = html.unescape(re.sub(r"\s+", " ", clean)).strip()
-    return featured_img, is_svg, clean[:600]
+    return featured_img, is_svg, clean[:max_chars]
 
 
 def normalize_blog_url(raw_url: str) -> Tuple[str, str, str]:
@@ -168,29 +177,105 @@ def normalize_blog_url(raw_url: str) -> Tuple[str, str, str]:
     return clean_url, host, path
 
 
-def http_request(method: str, url: str, headers=None, data=None, timeout: int = 30) -> Tuple[int, str]:
-    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="ignore")
-    except urllib.error.HTTPError as err:
-        return err.code, err.read().decode("utf-8", errors="ignore")
+def _compact_post(p: Dict[str, Any], include_body: bool = False, verbose: bool = False, blog_id: str = "") -> Dict[str, Any]:
+    pid = str(p.get("id", ""))
+    bid = str((p.get("blog") or {}).get("id") or blog_id or "")
+    content = p.get("content", "") or ""
+    featured_img, _, excerpt = extract_post_media_and_summary(content, max_chars=280)
+    item: Dict[str, Any] = {
+        "id": pid,
+        "status": p.get("status", "LIVE"),
+        "title": p.get("title", ""),
+        "url": p.get("url", ""),
+        "published": p.get("published", ""),
+        "updated": p.get("updated", ""),
+        "labels": p.get("labels", []),
+    }
+    if bid and pid:
+        item["edit_url"] = f"https://www.blogger.com/blog/post/edit/{bid}/{pid}"
+    if featured_img:
+        item["featured_image"] = featured_img
+    if include_body:
+        item["html_content"] = content
+    elif excerpt:
+        item["excerpt"] = excerpt
+    if verbose:
+        item["author"] = (p.get("author") or {}).get("displayName", "")
+        item["comments_count"] = int((p.get("replies") or {}).get("totalItems", 0) or 0)
+        item["reader_comments"] = p.get("readerComments", "")
+        if "customMetaData" in p:
+            item["custom_meta_data"] = p.get("customMetaData")
+    return item
+
+
+def _compact_page(pg: Dict[str, Any], include_body: bool = False, blog_id: str = "") -> Dict[str, Any]:
+    pg_id = str(pg.get("id", ""))
+    bid = str((pg.get("blog") or {}).get("id") or blog_id or "")
+    content = pg.get("content", "") or ""
+    _, _, excerpt = extract_post_media_and_summary(content, max_chars=240)
+    item: Dict[str, Any] = {
+        "id": pg_id,
+        "status": pg.get("status", "LIVE"),
+        "title": pg.get("title", ""),
+        "url": pg.get("url", ""),
+        "published": pg.get("published", ""),
+        "updated": pg.get("updated", ""),
+    }
+    if bid and pg_id:
+        item["edit_url"] = f"https://www.blogger.com/blog/page/edit/{bid}/{pg_id}"
+    if include_body:
+        item["html_content"] = content
+    elif excerpt:
+        item["excerpt"] = excerpt
+    return item
 
 
 class BloggerMCPServer:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        max_retries: int = 3,
+        base_delay: float = 0.6,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.cfg = load_settings()
+        self.max_retries = max_retries
+        self.base_delay = base_delay
+        self.sleep_fn = sleep_fn
         self._mem_token: Optional[Dict[str, Any]] = None
         self._lock = threading.Lock()
+        self._tool_schemas = {t["name"]: t["inputSchema"] for t in TOOLS}
         self._dispatch = {
+            # Blog discovery
+            "list_blogs": self.tool_list_blogs,
+            "get_blog_info": self.tool_get_blog_info,
+            # Post management
+            "list_posts": self.tool_list_posts,
+            "search_posts": self.tool_search_posts,
+            "get_post": self.tool_get_post,
+            "create_post": self.tool_create_post,
+            "update_post": self.tool_update_post,
+            "publish_post": self.tool_publish_post,
+            "revert_post_to_draft": self.tool_revert_post_to_draft,
+            "delete_post": self.tool_delete_post,
+            # Legacy post aliases (100% backward compatible)
+            "create_blogger_post": self.tool_create_blogger_post,
+            "schedule_blogger_post": self.tool_schedule_blogger_post,
+            "list_recent_posts": self.tool_list_recent_posts,
+            # Page management
+            "list_pages": self.tool_list_pages,
+            "get_page": self.tool_get_page,
+            "create_page": self.tool_create_page,
+            "update_page": self.tool_update_page,
+            "delete_page": self.tool_delete_page,
+            # Content utilities
+            "list_labels": self.tool_list_labels,
+            "list_comments": self.tool_list_comments,
+            # CDN, Memory & Social Audit
             "upload_image": self.tool_upload_image,
             "upload_svg_diagram": self.tool_upload_svg_diagram,
             "read_blog_memory": self.tool_read_blog_memory,
             "append_blog_memory": self.tool_append_blog_memory,
             "update_blog_memory": self.tool_update_blog_memory,
-            "create_blogger_post": self.tool_create_blogger_post,
-            "schedule_blogger_post": self.tool_schedule_blogger_post,
-            "list_recent_posts": self.tool_list_recent_posts,
             "get_unshared_fb_posts": self.tool_get_unshared_fb_posts,
             "audit_fb_blogger_urls": self.tool_audit_fb_blogger_urls,
             "download_image_for_fb": self.tool_download_image_for_fb,
@@ -200,6 +285,15 @@ class BloggerMCPServer:
     def _reload_cfg(self) -> Dict[str, Any]:
         self.cfg = load_settings()
         return self.cfg
+
+    def _resolve_blog_id(self, args: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+        bid = str(args.get("blog_id") or self.cfg.get("blog_id") or "").strip()
+        if not bid:
+            return "", (
+                "Error: BLOGGER_BLOG_ID is not configured. "
+                "Call `list_blogs` to discover your numeric Blog ID, or set BLOGGER_BLOG_ID / run `msa-blogger-mcp auth`."
+            )
+        return bid, None
 
     def _is_own_blog_host(self, host: str) -> bool:
         domains: Tuple[str, ...] = self.cfg["blog_domains"]
@@ -221,6 +315,815 @@ class BloggerMCPServer:
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, ensure_ascii=False)
+
+    def _load_env_token(self) -> Optional[Dict[str, Any]]:
+        raw_tok_json = str(self.cfg.get("token_json", "")).strip()
+        if raw_tok_json:
+            try:
+                if raw_tok_json.startswith("{"):
+                    return json.loads(raw_tok_json)
+                return json.loads(base64.b64decode(raw_tok_json).decode("utf-8"))
+            except Exception as err:
+                raise RuntimeError(f"Invalid BLOGGER_TOKEN_JSON format: {err}")
+
+        cid = str(self.cfg.get("client_id", "")).strip()
+        csec = str(self.cfg.get("client_secret", "")).strip()
+        rtok = str(self.cfg.get("refresh_token", "")).strip()
+        if cid and csec and rtok:
+            return {
+                "access_token": "",
+                "refresh_token": rtok,
+                "token_uri": str(self.cfg.get("token_uri", "https://oauth2.googleapis.com/token")),
+                "client_id": cid,
+                "client_secret": csec,
+                "expires_at": 0,
+            }
+        return None
+
+    def _get_access_token(self, force_refresh: bool = False) -> str:
+        with self._lock:
+            token_file: Path = self.cfg["token_file"]
+            persist_to_file = False
+
+            if self._mem_token is not None:
+                tok = self._mem_token
+            elif token_file.is_file():
+                with token_file.open("r", encoding="utf-8") as fh:
+                    tok = json.load(fh)
+                persist_to_file = True
+            else:
+                env_tok = self._load_env_token()
+                if env_tok is None:
+                    raise RuntimeError(
+                        "Google Blogger OAuth credentials are missing. "
+                        "Fix: Run `msa-blogger-mcp auth` (2-minute guided setup) or set "
+                        "BLOGGER_CLIENT_ID, BLOGGER_CLIENT_SECRET, and BLOGGER_REFRESH_TOKEN."
+                    )
+                tok = env_tok
+
+            needs_refresh = (
+                force_refresh
+                or not tok.get("access_token")
+                or time.time() >= float(tok.get("expires_at", 0) or 0)
+            )
+            if needs_refresh:
+                if not tok.get("refresh_token") or not tok.get("client_id") or not tok.get("client_secret"):
+                    raise RuntimeError(
+                        "OAuth refresh token is missing or incomplete. Fix: Run `msa-blogger-mcp auth` to re-authorize."
+                    )
+                body = urllib.parse.urlencode({
+                    "client_id": tok["client_id"],
+                    "client_secret": tok["client_secret"],
+                    "refresh_token": tok["refresh_token"],
+                    "grant_type": "refresh_token",
+                }).encode("utf-8")
+                status, text, _ = http_request_with_retry(
+                    method="POST",
+                    url=tok.get("token_uri", "https://oauth2.googleapis.com/token"),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    data=body,
+                    max_retries=self.max_retries,
+                    base_delay=self.base_delay,
+                    sleep_fn=self.sleep_fn,
+                )
+                if status != 200:
+                    raise RuntimeError(format_google_api_error(status, text, context="OAuth token refresh"))
+                new_tok = json.loads(text)
+                tok["access_token"] = new_tok["access_token"]
+                tok["expires_at"] = time.time() + int(new_tok.get("expires_in", 3600)) - 60
+                if persist_to_file:
+                    secure_write_file(token_file, json.dumps(tok, indent=2) + "\n")
+                else:
+                    self._mem_token = tok
+            return str(tok["access_token"])
+
+    def _api(
+        self,
+        method: str,
+        path_or_url: str,
+        payload: Optional[Dict[str, Any]] = None,
+        context: str = "Blogger API",
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        url = path_or_url if path_or_url.startswith("http") else f"{BLOGGER_API_BASE}{path_or_url}"
+        return blogger_api_json(
+            method=method,
+            url=url,
+            get_token_fn=self._get_access_token,
+            payload=payload,
+            context=context,
+            max_retries=self.max_retries,
+            base_delay=self.base_delay,
+            sleep_fn=self.sleep_fn,
+        )
+
+    def _fetch_all_blogger_posts(
+        self,
+        blog_id: str,
+        status_query: str = "status=LIVE&status=SCHEDULED",
+        fetch_bodies: bool = False,
+        max_pages: int = 15,
+    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        items: List[Dict[str, Any]] = []
+        page_token = None
+        pages = 0
+        fb_str = "true" if fetch_bodies else "false"
+        while pages < max_pages:
+            pages += 1
+            path = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts?maxResults=50&fetchBodies={fb_str}&{status_query}&view=ADMIN"
+            if page_token:
+                path += f"&pageToken={urllib.parse.quote(page_token, safe='')}"
+            data, err = self._api("GET", path, context="Fetch Blogger posts")
+            if err:
+                return [], err
+            assert data is not None
+            items.extend(data.get("items", []))
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+        return items, None
+
+    # -------------------------------------------------------------------------
+    # 1. Blog Discovery Tools
+    # -------------------------------------------------------------------------
+
+    def tool_list_blogs(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        data, err = self._api("GET", "/users/self/blogs?view=ADMIN", context="List blogs")
+        if err:
+            return err, True
+        assert data is not None
+        raw_items = data.get("items") or []
+        blogs = [
+            {
+                "blog_id": str(b.get("id", "")),
+                "name": b.get("name", ""),
+                "url": b.get("url", ""),
+                "status": b.get("status", ""),
+                "posts_count": int((b.get("posts") or {}).get("totalItems", 0) or 0),
+                "pages_count": int((b.get("pages") or {}).get("totalItems", 0) or 0),
+                "updated": b.get("updated", ""),
+            }
+            for b in raw_items
+        ]
+        return json.dumps({"count": len(blogs), "blogs": blogs}, indent=2, ensure_ascii=False), False
+
+    def tool_get_blog_info(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_url = str(args.get("blog_url", "")).strip()
+        if blog_url:
+            q = urllib.parse.quote(blog_url, safe="")
+            data, err = self._api("GET", f"/blogs/byurl?url={q}&view=ADMIN", context="Get blog by URL")
+        else:
+            blog_id, b_err = self._resolve_blog_id(args)
+            if b_err:
+                return b_err, True
+            data, err = self._api("GET", f"/blogs/{urllib.parse.quote(blog_id, safe='')}?view=ADMIN", context="Get blog info")
+        if err:
+            return err, True
+        assert data is not None
+        info = {
+            "blog_id": str(data.get("id", "")),
+            "name": data.get("name", ""),
+            "description": data.get("description", ""),
+            "url": data.get("url", ""),
+            "published": data.get("published", ""),
+            "updated": data.get("updated", ""),
+            "posts_count": int((data.get("posts") or {}).get("totalItems", 0) or 0),
+            "pages_count": int((data.get("pages") or {}).get("totalItems", 0) or 0),
+            "locale": data.get("locale", {}),
+        }
+        return json.dumps(info, indent=2, ensure_ascii=False), False
+
+    # -------------------------------------------------------------------------
+    # 2. Post Management Tools
+    # -------------------------------------------------------------------------
+
+    def tool_list_posts(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+
+        status_opt = str(args.get("status", "all")).lower()
+        if status_opt == "all":
+            statuses = ["LIVE", "DRAFT", "SCHEDULED"]
+        else:
+            statuses = [status_opt.upper()]
+
+        max_results = int(args.get("max_results", 10))
+        include_body = bool(args.get("include_body", False))
+        order_by = str(args.get("order_by", "published")).lower()
+        labels_arg = args.get("labels")
+        page_token = str(args.get("page_token", "")).strip()
+
+        q_parts = [
+            f"maxResults={max_results}",
+            f"fetchBodies={'true' if include_body else 'false'}",
+            f"orderBy={urllib.parse.quote(order_by, safe='')}",
+            "view=ADMIN",
+        ]
+        for st in statuses:
+            q_parts.append(f"status={st}")
+        if labels_arg:
+            if isinstance(labels_arg, list):
+                joined = ",".join(str(x).strip() for x in labels_arg if str(x).strip())
+            else:
+                joined = str(labels_arg).strip()
+            if joined:
+                q_parts.append(f"labels={urllib.parse.quote(joined, safe=',')}")
+        if page_token:
+            q_parts.append(f"pageToken={urllib.parse.quote(page_token, safe='')}")
+
+        path = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts?" + "&".join(q_parts)
+        data, err = self._api("GET", path, context="List posts")
+        if err:
+            return err, True
+        assert data is not None
+        items = [_compact_post(p, include_body=include_body, blog_id=blog_id) for p in (data.get("items") or [])]
+        out: Dict[str, Any] = {"count": len(items), "posts": items}
+        if data.get("nextPageToken"):
+            out["next_page_token"] = data["nextPageToken"]
+        return json.dumps(out, indent=2, ensure_ascii=False), False
+
+    def tool_search_posts(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        query = str(args["query"]).strip()
+        order_by = str(args.get("order_by", "published")).lower()
+        include_body = bool(args.get("include_body", False))
+        max_results = int(args.get("max_results", 10))
+
+        path = (
+            f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/search"
+            f"?q={urllib.parse.quote(query, safe='')}"
+            f"&orderBy={urllib.parse.quote(order_by, safe='')}"
+            f"&fetchBodies={'true' if include_body else 'false'}"
+        )
+        data, err = self._api("GET", path, context="Search posts")
+        if err:
+            return err, True
+        assert data is not None
+        raw_items = (data.get("items") or [])[:max_results]
+        posts = [_compact_post(p, include_body=include_body, blog_id=blog_id) for p in raw_items]
+        return json.dumps({"query": query, "count": len(posts), "posts": posts}, indent=2, ensure_ascii=False), False
+
+    def tool_get_post(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        post_id = str(args.get("post_id", "")).strip()
+        post_path = str(args.get("path", "")).strip()
+        include_body = bool(args.get("include_body", True))
+        verbose = bool(args.get("verbose", False))
+
+        if not post_id and not post_path:
+            return "Error: Provide either 'post_id' or URL 'path' (e.g. '/2026/12/my-post.html').", True
+
+        if post_id:
+            api_path = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}?view=ADMIN"
+        else:
+            if not post_path.startswith("/"):
+                post_path = "/" + post_path
+            api_path = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/bypath?path={urllib.parse.quote(post_path, safe='/')}&view=ADMIN"
+
+        data, err = self._api("GET", api_path, context="Get post")
+        if err:
+            return err, True
+        assert data is not None
+        return json.dumps(_compact_post(data, include_body=include_body, verbose=verbose, blog_id=blog_id), indent=2, ensure_ascii=False), False
+
+    def tool_create_post(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+
+        title = str(args["title"])
+        html_content = str(args["html_content"])
+        labels = args.get("labels")
+        is_draft = bool(args.get("is_draft", True))
+        publish_date_iso = str(args.get("publish_date_iso", "")).strip()
+        custom_meta_data = args.get("custom_meta_data")
+        reader_comments = args.get("reader_comments")
+        dry_run = bool(args.get("dry_run", False))
+
+        body: Dict[str, Any] = {"kind": "blogger#post", "title": title, "content": html_content}
+        if labels is not None:
+            body["labels"] = labels
+        if custom_meta_data is not None:
+            body["customMetaData"] = custom_meta_data
+        if reader_comments is not None:
+            body["readerComments"] = reader_comments
+
+        initial_draft = True if publish_date_iso else is_draft
+        endpoint = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts?isDraft={'true' if initial_draft else 'false'}"
+
+        if dry_run:
+            preview = {
+                "dry_run": True,
+                "action": "create_post",
+                "method": "POST",
+                "endpoint": endpoint,
+                "will_schedule_for": publish_date_iso or None,
+                "effective_status": "SCHEDULED" if publish_date_iso else ("DRAFT" if is_draft else "LIVE"),
+                "payload_summary": {
+                    "title": title,
+                    "content_length": len(html_content),
+                    "labels": labels or [],
+                    "is_draft": is_draft,
+                },
+            }
+            return json.dumps(preview, indent=2, ensure_ascii=False), False
+
+        post, err = self._api("POST", endpoint, payload=body, context="Create post")
+        if err:
+            return err, True
+        assert post is not None
+        post_id = str(post.get("id", ""))
+
+        if publish_date_iso:
+            pub_q = urllib.parse.quote(publish_date_iso, safe="")
+            pub_path = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}/publish?publishDate={pub_q}"
+            sched_post, s_err = self._api("POST", pub_path, context="Schedule created post")
+            if s_err:
+                return (
+                    f"Draft created (ID: {post_id}), but scheduling failed: {s_err}"
+                ), True
+            assert sched_post is not None
+            post = sched_post
+
+        return json.dumps(_compact_post(post, include_body=False, verbose=True, blog_id=blog_id), indent=2, ensure_ascii=False), False
+
+    def tool_update_post(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+
+        post_id = str(args["post_id"]).strip()
+        dry_run = bool(args.get("dry_run", False))
+
+        patch_body: Dict[str, Any] = {}
+        if "title" in args:
+            patch_body["title"] = args["title"]
+        if "html_content" in args:
+            patch_body["content"] = args["html_content"]
+        if "labels" in args:
+            patch_body["labels"] = args["labels"]
+        if "published" in args:
+            patch_body["published"] = args["published"]
+        if "custom_meta_data" in args:
+            patch_body["customMetaData"] = args["custom_meta_data"]
+        if "reader_comments" in args:
+            patch_body["readerComments"] = args["reader_comments"]
+
+        if not patch_body:
+            return "Error: Provide at least one field to update (title, html_content, labels, published, custom_meta_data, or reader_comments).", True
+
+        endpoint = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}"
+        if dry_run:
+            summary_fields = {
+                k: (f"<{len(v)} chars>" if k == "content" and isinstance(v, str) else v)
+                for k, v in patch_body.items()
+            }
+            return json.dumps({
+                "dry_run": True,
+                "action": "update_post",
+                "method": "PATCH",
+                "endpoint": endpoint,
+                "post_id": post_id,
+                "patched_fields_only": summary_fields,
+                "omitted_fields_preserved": True,
+            }, indent=2, ensure_ascii=False), False
+
+        updated, err = self._api("PATCH", endpoint, payload=patch_body, context=f"Update post {post_id}")
+        if err:
+            return err, True
+        assert updated is not None
+        return json.dumps(_compact_post(updated, include_body=False, verbose=True, blog_id=blog_id), indent=2, ensure_ascii=False), False
+
+    def tool_publish_post(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        post_id = str(args["post_id"]).strip()
+        publish_date_iso = str(args.get("publish_date_iso", "")).strip()
+        dry_run = bool(args.get("dry_run", False))
+
+        endpoint = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}/publish"
+        if publish_date_iso:
+            endpoint += f"?publishDate={urllib.parse.quote(publish_date_iso, safe='')}"
+
+        if dry_run:
+            return json.dumps({
+                "dry_run": True,
+                "action": "publish_post",
+                "method": "POST",
+                "endpoint": endpoint,
+                "post_id": post_id,
+                "publish_date_iso": publish_date_iso or "IMMEDIATE",
+            }, indent=2, ensure_ascii=False), False
+
+        published, err = self._api("POST", endpoint, context=f"Publish post {post_id}")
+        if err:
+            return err, True
+        assert published is not None
+        return json.dumps(_compact_post(published, include_body=False, verbose=True, blog_id=blog_id), indent=2, ensure_ascii=False), False
+
+    def tool_revert_post_to_draft(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        post_id = str(args["post_id"]).strip()
+        dry_run = bool(args.get("dry_run", False))
+        endpoint = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}/revert"
+
+        if dry_run:
+            return json.dumps({
+                "dry_run": True,
+                "action": "revert_post_to_draft",
+                "method": "POST",
+                "endpoint": endpoint,
+                "post_id": post_id,
+            }, indent=2, ensure_ascii=False), False
+
+        reverted, err = self._api("POST", endpoint, context=f"Revert post {post_id} to draft")
+        if err:
+            return err, True
+        assert reverted is not None
+        return json.dumps(_compact_post(reverted, include_body=False, verbose=True, blog_id=blog_id), indent=2, ensure_ascii=False), False
+
+    def tool_delete_post(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        post_id = str(args["post_id"]).strip()
+        use_trash = bool(args.get("use_trash", False))
+        dry_run = bool(args.get("dry_run", False))
+        confirm = bool(args.get("confirm", False))
+
+        endpoint = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}"
+        if use_trash:
+            endpoint += "?useTrash=true"
+
+        if dry_run:
+            return json.dumps({
+                "dry_run": True,
+                "action": "delete_post",
+                "method": "DELETE",
+                "endpoint": endpoint,
+                "post_id": post_id,
+                "use_trash": use_trash,
+                "confirm_provided": confirm,
+            }, indent=2, ensure_ascii=False), False
+
+        if not confirm:
+            return (
+                "Safety guardrail blocked delete_post: Deletion is permanent unless use_trash=true. "
+                "Re-run with `confirm: true` after verifying the post_id (or pass `dry_run: true` to preview)."
+            ), True
+
+        _, err = self._api("DELETE", endpoint, context=f"Delete post {post_id}")
+        if err:
+            return err, True
+        return json.dumps({"deleted": True, "post_id": post_id, "moved_to_trash": use_trash}, indent=2), False
+
+    # -------------------------------------------------------------------------
+    # Backward-Compatible Post Tools (Preserves Existing Workflows 100%)
+    # -------------------------------------------------------------------------
+
+    def tool_create_blogger_post(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+
+        title = str(args["title"])
+        html_content = str(args["html_content"])
+        labels = args.get("labels")
+        publish_date_iso = str(args.get("publish_date_iso", "")).strip()
+        dry_run = bool(args.get("dry_run", False))
+
+        if dry_run:
+            return self.tool_create_post({
+                "blog_id": blog_id,
+                "title": title,
+                "html_content": html_content,
+                "labels": labels,
+                "is_draft": True,
+                "publish_date_iso": publish_date_iso,
+                "dry_run": True,
+            })
+
+        body: Dict[str, Any] = {"kind": "blogger#post", "title": title, "content": html_content}
+        if labels:
+            body["labels"] = labels
+
+        post, err = self._api("POST", f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts?isDraft=true", payload=body, context="Create Blogger draft")
+        if err:
+            return err, True
+        assert post is not None
+        post_id = str(post["id"])
+        edit_url = f"https://www.blogger.com/blog/post/edit/{blog_id}/{post_id}"
+
+        if publish_date_iso:
+            pub_q = urllib.parse.quote(publish_date_iso, safe="")
+            scheduled, s_err = self._api(
+                "POST",
+                f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}/publish?publishDate={pub_q}",
+                context="Schedule Blogger post",
+            )
+            if s_err:
+                return f"Draft created (ID: {post_id}, Edit URL: {edit_url}), but scheduling failed: {s_err}", True
+            assert scheduled is not None
+            return (
+                "Post scheduled successfully!\n"
+                f"Post ID: {post_id}\n"
+                f"Edit URL: {edit_url}\n"
+                f"Scheduled Time: {publish_date_iso}\n"
+                f"URL: {scheduled.get('url', 'N/A')}"
+            ), False
+
+        return (
+            "Draft saved successfully!\n"
+            f"Post ID: {post_id}\n"
+            f"Edit URL: {edit_url}"
+        ), False
+
+    def tool_schedule_blogger_post(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        post_id = str(args["post_id"]).strip()
+        publish_date_iso = str(args["publish_date_iso"]).strip()
+        pub_q = urllib.parse.quote(publish_date_iso, safe="")
+        scheduled, err = self._api(
+            "POST",
+            f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}/publish?publishDate={pub_q}",
+            context=f"Schedule post {post_id}",
+        )
+        if err:
+            return err, True
+        assert scheduled is not None
+        return (
+            "Draft scheduled successfully!\n"
+            f"Post ID: {post_id}\n"
+            f"Scheduled Time: {publish_date_iso}\n"
+            f"URL: {scheduled.get('url', 'N/A')}"
+        ), False
+
+    def tool_list_recent_posts(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        max_results = int(args.get("max_results", 5))
+        path = (
+            f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts"
+            f"?maxResults={max_results}&fetchBodies=false&status=LIVE&status=DRAFT&status=SCHEDULED&view=ADMIN"
+        )
+        data, err = self._api("GET", path, context="List recent posts")
+        if err:
+            return err, True
+        assert data is not None
+        items = data.get("items") or []
+        if not items:
+            return "No posts found.", False
+        lines = [
+            f"- [{p.get('status')}] {p.get('title')} (ID: {p.get('id')}, Date: {p.get('published', 'Draft')}, URL: {p.get('url', 'N/A')})"
+            for p in items
+        ]
+        return "\n".join(lines), False
+
+    # -------------------------------------------------------------------------
+    # 3. Page Management Tools
+    # -------------------------------------------------------------------------
+
+    def tool_list_pages(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        status_opt = str(args.get("status", "all")).lower()
+        statuses = ["LIVE", "DRAFT"] if status_opt == "all" else [status_opt.upper()]
+        max_results = int(args.get("max_results", 20))
+        include_body = bool(args.get("include_body", False))
+        page_token = str(args.get("page_token", "")).strip()
+
+        q_parts = [
+            f"maxResults={max_results}",
+            f"fetchBodies={'true' if include_body else 'false'}",
+            "view=ADMIN",
+        ]
+        for st in statuses:
+            q_parts.append(f"status={st}")
+        if page_token:
+            q_parts.append(f"pageToken={urllib.parse.quote(page_token, safe='')}")
+
+        data, err = self._api("GET", f"/blogs/{urllib.parse.quote(blog_id, safe='')}/pages?" + "&".join(q_parts), context="List pages")
+        if err:
+            return err, True
+        assert data is not None
+        pages = [_compact_page(pg, include_body=include_body, blog_id=blog_id) for pg in (data.get("items") or [])]
+        out: Dict[str, Any] = {"count": len(pages), "pages": pages}
+        if data.get("nextPageToken"):
+            out["next_page_token"] = data["nextPageToken"]
+        return json.dumps(out, indent=2, ensure_ascii=False), False
+
+    def tool_get_page(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        page_id = str(args["page_id"]).strip()
+        include_body = bool(args.get("include_body", True))
+        data, err = self._api(
+            "GET",
+            f"/blogs/{urllib.parse.quote(blog_id, safe='')}/pages/{urllib.parse.quote(page_id, safe='')}?view=ADMIN",
+            context=f"Get page {page_id}",
+        )
+        if err:
+            return err, True
+        assert data is not None
+        return json.dumps(_compact_page(data, include_body=include_body, blog_id=blog_id), indent=2, ensure_ascii=False), False
+
+    def tool_create_page(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        title = str(args["title"])
+        html_content = str(args["html_content"])
+        is_draft = bool(args.get("is_draft", True))
+        dry_run = bool(args.get("dry_run", False))
+
+        endpoint = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/pages?isDraft={'true' if is_draft else 'false'}"
+        body = {"kind": "blogger#page", "title": title, "content": html_content}
+
+        if dry_run:
+            return json.dumps({
+                "dry_run": True,
+                "action": "create_page",
+                "method": "POST",
+                "endpoint": endpoint,
+                "effective_status": "DRAFT" if is_draft else "LIVE",
+                "payload_summary": {"title": title, "content_length": len(html_content), "is_draft": is_draft},
+            }, indent=2, ensure_ascii=False), False
+
+        created, err = self._api("POST", endpoint, payload=body, context="Create page")
+        if err:
+            return err, True
+        assert created is not None
+        return json.dumps(_compact_page(created, include_body=False, blog_id=blog_id), indent=2, ensure_ascii=False), False
+
+    def tool_update_page(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        page_id = str(args["page_id"]).strip()
+        dry_run = bool(args.get("dry_run", False))
+
+        patch_body: Dict[str, Any] = {}
+        if "title" in args:
+            patch_body["title"] = args["title"]
+        if "html_content" in args:
+            patch_body["content"] = args["html_content"]
+        publish_flag = args.get("publish")
+        revert_flag = args.get("revert")
+
+        if not patch_body and publish_flag is None and revert_flag is None:
+            return "Error: Provide at least one field to update (title, html_content, publish, or revert).", True
+
+        q_params = []
+        if publish_flag is True:
+            q_params.append("publish=true")
+        elif revert_flag is True:
+            q_params.append("revert=true")
+        qs = ("?" + "&".join(q_params)) if q_params else ""
+        endpoint = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/pages/{urllib.parse.quote(page_id, safe='')}{qs}"
+
+        if dry_run:
+            summary_fields = {
+                k: (f"<{len(v)} chars>" if k == "content" and isinstance(v, str) else v)
+                for k, v in patch_body.items()
+            }
+            return json.dumps({
+                "dry_run": True,
+                "action": "update_page",
+                "method": "PATCH",
+                "endpoint": endpoint,
+                "page_id": page_id,
+                "patched_fields_only": summary_fields,
+            }, indent=2, ensure_ascii=False), False
+
+        updated, err = self._api("PATCH", endpoint, payload=patch_body, context=f"Update page {page_id}")
+        if err:
+            return err, True
+        assert updated is not None
+        return json.dumps(_compact_page(updated, include_body=False, blog_id=blog_id), indent=2, ensure_ascii=False), False
+
+    def tool_delete_page(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        page_id = str(args["page_id"]).strip()
+        use_trash = bool(args.get("use_trash", False))
+        dry_run = bool(args.get("dry_run", False))
+        confirm = bool(args.get("confirm", False))
+
+        endpoint = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/pages/{urllib.parse.quote(page_id, safe='')}"
+        if use_trash:
+            endpoint += "?useTrash=true"
+
+        if dry_run:
+            return json.dumps({
+                "dry_run": True,
+                "action": "delete_page",
+                "method": "DELETE",
+                "endpoint": endpoint,
+                "page_id": page_id,
+                "use_trash": use_trash,
+                "confirm_provided": confirm,
+            }, indent=2, ensure_ascii=False), False
+
+        if not confirm:
+            return (
+                "Safety guardrail blocked delete_page: Page deletion is destructive. "
+                "Re-run with `confirm: true` after verifying page_id (or pass `dry_run: true` to preview)."
+            ), True
+
+        _, err = self._api("DELETE", endpoint, context=f"Delete page {page_id}")
+        if err:
+            return err, True
+        return json.dumps({"deleted": True, "page_id": page_id, "moved_to_trash": use_trash}, indent=2), False
+
+    # -------------------------------------------------------------------------
+    # 4. Content Utility Tools
+    # -------------------------------------------------------------------------
+
+    def tool_list_labels(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        status_opt = str(args.get("status", "all")).lower()
+        if status_opt == "all":
+            sq = "status=LIVE&status=DRAFT&status=SCHEDULED"
+        else:
+            sq = f"status={status_opt.upper()}"
+
+        items, err = self._fetch_all_blogger_posts(blog_id=blog_id, status_query=sq, fetch_bodies=False, max_pages=10)
+        if err:
+            return err, True
+
+        counts: Counter[str] = Counter()
+        for p in items:
+            for lb in (p.get("labels") or []):
+                s = str(lb).strip()
+                if s:
+                    counts[s] += 1
+
+        ranked = [{"label": k, "post_count": v} for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))]
+        return json.dumps({
+            "posts_scanned": len(items),
+            "unique_labels_count": len(ranked),
+            "labels": ranked,
+        }, indent=2, ensure_ascii=False), False
+
+    def tool_list_comments(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
+        post_id = str(args.get("post_id", "")).strip()
+        status_opt = str(args.get("status", "live")).lower()
+        max_results = int(args.get("max_results", 20))
+        page_token = str(args.get("page_token", "")).strip()
+
+        q_parts = [f"maxResults={max_results}", "fetchBodies=true", f"status={status_opt.upper()}"]
+        if post_id:
+            q_parts.append("view=ADMIN")
+            base = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(post_id, safe='')}/comments"
+        else:
+            base = f"/blogs/{urllib.parse.quote(blog_id, safe='')}/comments"
+        if page_token:
+            q_parts.append(f"pageToken={urllib.parse.quote(page_token, safe='')}")
+
+        data, err = self._api("GET", f"{base}?" + "&".join(q_parts), context="List comments")
+        if err:
+            return err, True
+        assert data is not None
+
+        comments = []
+        for c in (data.get("items") or []):
+            _, _, plain = extract_post_media_and_summary(c.get("content", ""), max_chars=500)
+            comments.append({
+                "comment_id": str(c.get("id", "")),
+                "post_id": str((c.get("post") or {}).get("id") or post_id),
+                "status": c.get("status", "LIVE"),
+                "author": (c.get("author") or {}).get("displayName", "Anonymous"),
+                "published": c.get("published", ""),
+                "updated": c.get("updated", ""),
+                "text": plain,
+            })
+
+        out: Dict[str, Any] = {"count": len(comments), "comments": comments}
+        if data.get("nextPageToken"):
+            out["next_page_token"] = data["nextPageToken"]
+        return json.dumps(out, indent=2, ensure_ascii=False), False
+
+    # -------------------------------------------------------------------------
+    # 5. CDN Media, Persistent Memory & Social Deduplication Tools
+    # -------------------------------------------------------------------------
 
     def _upload_bytes_to_github(self, raw_bytes: bytes, safe_name: str, commit_msg: str) -> Tuple[str, bool]:
         gh_token = self.cfg["github_token"]
@@ -247,105 +1150,22 @@ class BloggerMCPServer:
             "branch": gh_branch,
         }).encode("utf-8")
 
-        status, text = http_request("PUT", api_url, headers=headers, data=payload)
+        status, text, _ = http_request_with_retry(
+            "PUT",
+            api_url,
+            headers=headers,
+            data=payload,
+            max_retries=self.max_retries,
+            base_delay=self.base_delay,
+            sleep_fn=self.sleep_fn,
+        )
         if status in (200, 201):
             cdn_url = f"https://cdn.jsdelivr.net/gh/{gh_repo}@{gh_branch}/{remote_path}"
             return cdn_url, False
         return f"GitHub upload failed ({status}): {text}", True
 
-    def _load_env_token(self) -> Optional[Dict[str, Any]]:
-        raw_tok_json = str(self.cfg.get("token_json", "")).strip()
-        if raw_tok_json:
-            try:
-                if raw_tok_json.startswith("{"):
-                    return json.loads(raw_tok_json)
-                return json.loads(base64.b64decode(raw_tok_json).decode("utf-8"))
-            except Exception as err:
-                raise RuntimeError(f"Invalid BLOGGER_TOKEN_JSON format: {err}")
-
-        cid = str(self.cfg.get("client_id", "")).strip()
-        csec = str(self.cfg.get("client_secret", "")).strip()
-        rtok = str(self.cfg.get("refresh_token", "")).strip()
-        if cid and csec and rtok:
-            return {
-                "access_token": "",
-                "refresh_token": rtok,
-                "token_uri": str(self.cfg.get("token_uri", "https://oauth2.googleapis.com/token")),
-                "client_id": cid,
-                "client_secret": csec,
-                "expires_at": 0,
-            }
-        return None
-
-    def _get_access_token(self) -> str:
-        with self._lock:
-            token_file: Path = self.cfg["token_file"]
-            persist_to_file = False
-
-            if self._mem_token is not None:
-                tok = self._mem_token
-            elif token_file.is_file():
-                with token_file.open("r", encoding="utf-8") as fh:
-                    tok = json.load(fh)
-                persist_to_file = True
-            else:
-                env_tok = self._load_env_token()
-                if env_tok is None:
-                    raise RuntimeError(
-                        f"OAuth credentials not found. Either run `msa-blogger-mcp-auth` to create {token_file}, "
-                        "or set BLOGGER_CLIENT_ID + BLOGGER_CLIENT_SECRET + BLOGGER_REFRESH_TOKEN (or BLOGGER_TOKEN_JSON)."
-                    )
-                tok = env_tok
-
-            if time.time() >= tok.get("expires_at", 0) or not tok.get("access_token"):
-                body = urllib.parse.urlencode({
-                    "client_id": tok["client_id"],
-                    "client_secret": tok["client_secret"],
-                    "refresh_token": tok["refresh_token"],
-                    "grant_type": "refresh_token",
-                }).encode("utf-8")
-                status, text = http_request("POST", tok.get("token_uri", "https://oauth2.googleapis.com/token"), data=body)
-                if status != 200:
-                    raise RuntimeError(f"OAuth token refresh failed ({status}): {text}")
-                new_tok = json.loads(text)
-                tok["access_token"] = new_tok["access_token"]
-                tok["expires_at"] = time.time() + int(new_tok.get("expires_in", 3600)) - 60
-                if persist_to_file:
-                    with token_file.open("w", encoding="utf-8") as fh:
-                        json.dump(tok, fh, indent=2)
-                else:
-                    self._mem_token = tok
-            return tok["access_token"]
-
-    def _fetch_all_blogger_posts(
-        self, status_query: str = "status=LIVE&status=SCHEDULED", fetch_bodies: bool = False, max_pages: int = 15
-    ) -> List[Dict[str, Any]]:
-        blog_id = self.cfg["blog_id"]
-        token = self._get_access_token()
-        items: List[Dict[str, Any]] = []
-        page_token = None
-        pages = 0
-        fb_str = "true" if fetch_bodies else "false"
-        while pages < max_pages:
-            pages += 1
-            url = (
-                f"https://www.googleapis.com/blogger/v3/blogs/{blog_id}/posts"
-                f"?maxResults=50&fetchBodies={fb_str}&{status_query}"
-            )
-            if page_token:
-                url += f"&pageToken={urllib.parse.quote(page_token, safe='')}"
-            status, text = http_request("GET", url, headers={"Authorization": f"Bearer {token}"})
-            if status != 200:
-                raise RuntimeError(f"Blogger fetch error ({status}): {text}")
-            payload = json.loads(text)
-            items.extend(payload.get("items", []))
-            page_token = payload.get("nextPageToken")
-            if not page_token:
-                break
-        return items
-
     def tool_upload_image(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        image_path = str(args.get("image_path", "")).strip()
+        image_path = str(args["image_path"]).strip()
         delete_after = bool(args.get("delete_after_upload", True))
         src_path = Path(image_path).expanduser()
         if not image_path or not src_path.is_file():
@@ -374,7 +1194,7 @@ class BloggerMCPServer:
         return f"{cdn_url}{deleted_note}", False
 
     def tool_upload_svg_diagram(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        svg_code = str(args.get("svg_code", ""))
+        svg_code = str(args["svg_code"])
         filename = str(args.get("filename", "diagram.svg"))
 
         if "<svg" not in svg_code.lower():
@@ -401,7 +1221,7 @@ class BloggerMCPServer:
         return mem_file.read_text(encoding="utf-8"), False
 
     def tool_append_blog_memory(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        entry = str(args.get("entry", "")).strip()
+        entry = str(args["entry"]).strip()
         if not entry:
             return "Error: 'entry' text cannot be empty.", True
 
@@ -414,7 +1234,7 @@ class BloggerMCPServer:
         return f"Appended memory entry to: {mem_file}", False
 
     def tool_update_blog_memory(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        content = str(args.get("content", "")).strip()
+        content = str(args["content"]).strip()
         if not content:
             return "Error: Memory 'content' cannot be empty.", True
 
@@ -427,110 +1247,10 @@ class BloggerMCPServer:
         mem_file.write_text(content + "\n", encoding="utf-8")
         return f"Updated {mem_file} (previous version backed up to {mem_bak.name}).", False
 
-    def tool_create_blogger_post(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        blog_id = self.cfg["blog_id"]
-        if not blog_id:
-            return "Error: BLOGGER_BLOG_ID environment variable is not set.", True
-
-        title = str(args.get("title", ""))
-        html_content = str(args.get("html_content", ""))
-        labels = args.get("labels")
-        publish_date_iso = args.get("publish_date_iso")
-
-        token = self._get_access_token()
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        }
-        body: Dict[str, Any] = {"kind": "blogger#post", "title": title, "content": html_content}
-        if labels:
-            body["labels"] = labels
-
-        url = f"https://www.googleapis.com/blogger/v3/blogs/{blog_id}/posts?isDraft=true"
-        status, text = http_request("POST", url, headers=headers, data=json.dumps(body).encode("utf-8"))
-        if status not in (200, 201):
-            return f"Blogger draft creation error ({status}): {text}", True
-
-        post = json.loads(text)
-        post_id = post["id"]
-        edit_url = f"https://www.blogger.com/blog/post/edit/{blog_id}/{post_id}"
-
-        if publish_date_iso:
-            pub_q = urllib.parse.quote(str(publish_date_iso), safe="")
-            pub_url = f"https://www.googleapis.com/blogger/v3/blogs/{blog_id}/posts/{post_id}/publish?publishDate={pub_q}"
-            p_status, p_text = http_request("POST", pub_url, headers={"Authorization": f"Bearer {token}"}, data=b"")
-            if p_status not in (200, 201):
-                return (
-                    f"Draft created (ID: {post_id}, Edit URL: {edit_url}), "
-                    f"but scheduling failed ({p_status}): {p_text}"
-                ), True
-            scheduled = json.loads(p_text)
-            return (
-                "Post scheduled successfully!\n"
-                f"Post ID: {post_id}\n"
-                f"Edit URL: {edit_url}\n"
-                f"Scheduled Time: {publish_date_iso}\n"
-                f"URL: {scheduled.get('url', 'N/A')}"
-            ), False
-
-        return (
-            "Draft saved successfully!\n"
-            f"Post ID: {post_id}\n"
-            f"Edit URL: {edit_url}"
-        ), False
-
-    def tool_schedule_blogger_post(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        blog_id = self.cfg["blog_id"]
-        if not blog_id:
-            return "Error: BLOGGER_BLOG_ID environment variable is not set.", True
-
-        post_id = str(args.get("post_id", "")).strip()
-        publish_date_iso = str(args.get("publish_date_iso", "")).strip()
-        if not post_id or not publish_date_iso:
-            return "Error: Both 'post_id' and 'publish_date_iso' are required.", True
-
-        token = self._get_access_token()
-        pub_q = urllib.parse.quote(publish_date_iso, safe="")
-        pub_url = f"https://www.googleapis.com/blogger/v3/blogs/{blog_id}/posts/{post_id}/publish?publishDate={pub_q}"
-        status, text = http_request("POST", pub_url, headers={"Authorization": f"Bearer {token}"}, data=b"")
-        if status not in (200, 201):
-            return f"Schedule error ({status}): {text}", True
-
-        scheduled = json.loads(text)
-        return (
-            "Draft scheduled successfully!\n"
-            f"Post ID: {post_id}\n"
-            f"Scheduled Time: {publish_date_iso}\n"
-            f"URL: {scheduled.get('url', 'N/A')}"
-        ), False
-
-    def tool_list_recent_posts(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        blog_id = self.cfg["blog_id"]
-        if not blog_id:
-            return "Error: BLOGGER_BLOG_ID environment variable is not set.", True
-
-        max_results = int(args.get("max_results", 5))
-        token = self._get_access_token()
-        url = (
-            f"https://www.googleapis.com/blogger/v3/blogs/{blog_id}/posts"
-            f"?maxResults={max_results}&status=LIVE&status=DRAFT&status=SCHEDULED"
-        )
-        status, text = http_request("GET", url, headers={"Authorization": f"Bearer {token}"})
-        if status != 200:
-            return f"Blogger list error ({status}): {text}", True
-
-        items = json.loads(text).get("items", [])
-        if not items:
-            return "No posts found.", False
-        lines = [
-            f"- [{p.get('status')}] {p.get('title')} (ID: {p.get('id')}, Date: {p.get('published', 'Draft')}, URL: {p.get('url', 'N/A')})"
-            for p in items
-        ]
-        return "\n".join(lines), False
-
     def tool_get_unshared_fb_posts(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        if not self.cfg["blog_id"]:
-            return "Error: BLOGGER_BLOG_ID environment variable is not set.", True
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
 
         limit = max(1, min(int(args.get("limit", 50)), 100))
         status_filter = str(args.get("status_filter", "ALL")).upper()
@@ -542,7 +1262,9 @@ class BloggerMCPServer:
             status_query = "status=LIVE&status=SCHEDULED"
 
         shared = self._load_fb_shared()
-        all_items = self._fetch_all_blogger_posts(status_query=status_query, fetch_bodies=True, max_pages=10)
+        all_items, err = self._fetch_all_blogger_posts(blog_id=blog_id, status_query=status_query, fetch_bodies=True, max_pages=10)
+        if err:
+            return err, True
         collected = []
 
         for p in all_items:
@@ -576,16 +1298,17 @@ class BloggerMCPServer:
         return json.dumps(result, indent=2, ensure_ascii=False), False
 
     def tool_audit_fb_blogger_urls(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        if not self.cfg["blog_id"]:
-            return "Error: BLOGGER_BLOG_ID environment variable is not set.", True
+        blog_id, b_err = self._resolve_blog_id(args)
+        if b_err:
+            return b_err, True
 
-        urls = args.get("urls") or []
-        if not isinstance(urls, list) or not urls:
-            return "Error: Provide a non-empty list of URLs in 'urls'.", True
-
-        active_items = self._fetch_all_blogger_posts(
-            status_query="status=LIVE&status=SCHEDULED", fetch_bodies=False, max_pages=15
+        urls = args["urls"]
+        active_items, err = self._fetch_all_blogger_posts(
+            blog_id=blog_id, status_query="status=LIVE&status=SCHEDULED", fetch_bodies=False, max_pages=15
         )
+        if err:
+            return err, True
+
         active_by_path = {}
         for p in active_items:
             p_url = p.get("url", "")
@@ -634,11 +1357,14 @@ class BloggerMCPServer:
                 continue
 
             try:
-                http_status, body = http_request(
+                http_status, body, _ = http_request_with_retry(
                     "GET",
                     clean_u,
                     headers={"User-Agent": f"msa-blogger-mcp/{__version__}"},
                     timeout=15,
+                    max_retries=1,
+                    base_delay=self.base_delay,
+                    sleep_fn=self.sleep_fn,
                 )
                 is_dead = (
                     http_status in (404, 410)
@@ -660,11 +1386,11 @@ class BloggerMCPServer:
                         "action": "REVIEW_MANUALLY",
                         "reason": "Not listed in active Blogger posts, but URL did not return 404; review before deleting.",
                     })
-            except Exception as err:
+            except Exception as exc:
                 results.append({
                     "input_url": raw_u,
                     "action": "REVIEW_MANUALLY",
-                    "reason": f"Verification failed ({err}); do not delete automatically.",
+                    "reason": f"Verification failed ({exc}); do not delete automatically.",
                 })
 
         summary = {
@@ -678,15 +1404,15 @@ class BloggerMCPServer:
         return json.dumps(summary, indent=2, ensure_ascii=False), False
 
     def tool_download_image_for_fb(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        image_url = str(args.get("image_url", "")).strip()
+        image_url = str(args["image_url"]).strip()
         filename = str(args.get("filename", "")).strip()
         if not image_url.startswith(("http://", "https://")):
             return "Error: A valid http/https 'image_url' is required.", True
 
         fb_tmp_dir: Path = self.cfg["fb_tmp_dir"]
         fb_tmp_dir.mkdir(parents=True, exist_ok=True)
-        req = urllib.request.Request(image_url, headers={"User-Agent": f"msa-blogger-mcp/{__version__}"})
         try:
+            req = urllib.request.Request(image_url, headers={"User-Agent": f"msa-blogger-mcp/{__version__}"})
             with urllib.request.urlopen(req, timeout=30) as resp:
                 raw_bytes = resp.read()
                 ctype = resp.headers.get("Content-Type", "").lower()
@@ -719,10 +1445,7 @@ class BloggerMCPServer:
         return str(local_path), False
 
     def tool_mark_fb_shared(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        post_id = str(args.get("post_id", "")).strip()
-        if not post_id:
-            return "Error: 'post_id' is required.", True
-
+        post_id = str(args["post_id"]).strip()
         shared = self._load_fb_shared()
         shared[post_id] = {
             "title": str(args.get("title", "")),
@@ -744,6 +1467,10 @@ class BloggerMCPServer:
                     cleanup_note = f" (Warning: could not delete temp image: {err})"
 
         return f"Post ID {post_id} recorded as shared (total shared: {len(shared)}).{cleanup_note}", False
+
+    # -------------------------------------------------------------------------
+    # JSON-RPC 2.0 Dispatcher
+    # -------------------------------------------------------------------------
 
     def handle_jsonrpc(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Process one JSON-RPC 2.0 MCP message and return a response dict (or None for notifications)."""
@@ -787,15 +1514,23 @@ class BloggerMCPServer:
         if method == "prompts/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
         if method == "tools/call":
-            name = params.get("name")
-            args = params.get("arguments") or {}
+            name = str(params.get("name", ""))
+            raw_args = params.get("arguments")
             self._reload_cfg()
             handler = self._dispatch.get(name)
+            if handler is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True},
+                }
+
+            schema = self._tool_schemas.get(name, {"type": "object", "properties": {}})
             try:
-                if handler is None:
-                    out, is_err = f"Unknown tool: {name}", True
-                else:
-                    out, is_err = handler(args)
+                validated_args = validate_tool_Input(name, schema, raw_args)
+                out, is_err = handler(validated_args)
+            except ValidationError as verr:
+                out, is_err = f"Validation Error: {verr}", True
             except Exception as err:
                 out, is_err = f"Error: {err}", True
             return {
@@ -807,164 +1542,476 @@ class BloggerMCPServer:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
-TOOLS = [
+def _ann(title: str, read_only: bool = False, destructive: bool = False, idempotent: bool = False, open_world: bool = True) -> Dict[str, Any]:
+    return {
+        "title": title,
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    }
+
+
+TOOLS: List[Dict[str, Any]] = [
+    # --- Blog Discovery ---
     {
-        "name": "upload_image",
-        "description": "Strip C2PA/JUMBF, XMP, and EXIF metadata from a local PNG/JPEG/WebP/SVG image, upload it to GitHub, return its jsDelivr CDN URL, and optionally delete the local file.",
+        "name": "list_blogs",
+        "description": "Discover all Google Blogger blogs accessible by the authenticated user, returning numeric blog_id, name, URL, and post/page counts.",
+        "annotations": _ann("List Blogger Blogs", read_only=True, idempotent=True),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "get_blog_info",
+        "description": "Fetch metadata for a Blogger blog (blog_id, name, description, URL, post/page counts, locale) by configured BLOGGER_BLOG_ID, explicit blog_id, or blog_url.",
+        "annotations": _ann("Get Blog Info", read_only=True, idempotent=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "image_path": {"type": "string", "description": "Absolute or relative path to the local image file."},
-                "delete_after_upload": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "Delete the local source image after a successful upload.",
+                "blog_id": {"type": "string", "description": "Optional numeric Blogger Blog ID override."},
+                "blog_url": {"type": "string", "description": "Optional public blog URL (e.g. 'https://example.blogspot.com') to look up by URL."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    # --- Post Management ---
+    {
+        "name": "list_posts",
+        "description": "List Blogger posts with status filtering (live, draft, scheduled, all), label filtering, pagination (page_token), and token-efficient summaries.",
+        "annotations": _ann("List Posts", read_only=True, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "status": {
+                    "type": "string",
+                    "enum": ["all", "live", "draft", "scheduled"],
+                    "default": "all",
+                    "description": "Filter posts by publishing status.",
                 },
+                "labels": {"type": "string", "description": "Optional comma-separated label filter (e.g. 'AutoCAD,Tutorial')."},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum posts per page (1-50)."},
+                "page_token": {"type": "string", "description": "Pagination token returned as next_page_token from a previous call."},
+                "order_by": {"type": "string", "enum": ["published", "updated"], "default": "published", "description": "Sort field."},
+                "include_body": {"type": "boolean", "default": False, "description": "Include full HTML body (false returns a compact excerpt to save tokens)."},
             },
-            "required": ["image_path"],
+            "additionalProperties": False,
         },
     },
     {
-        "name": "upload_svg_diagram",
-        "description": "Clean comments and <metadata> from raw SVG markup, upload it to GitHub, and return a fast jsDelivr CDN URL.",
+        "name": "search_posts",
+        "description": "Search Blogger posts matching a full-text query string.",
+        "annotations": _ann("Search Posts", read_only=True, idempotent=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "svg_code": {"type": "string", "description": "Raw <svg>...</svg> markup."},
-                "filename": {"type": "string", "description": "Target SVG filename (e.g., diagram.svg)."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "query": {"type": "string", "minLength": 1, "description": "Search query string."},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum posts to return (1-50)."},
+                "order_by": {"type": "string", "enum": ["published", "updated"], "default": "published", "description": "Sort order."},
+                "include_body": {"type": "boolean", "default": False, "description": "Include full HTML content in results."},
             },
-            "required": ["svg_code", "filename"],
+            "required": ["query"],
+            "additionalProperties": False,
         },
     },
     {
-        "name": "read_blog_memory",
-        "description": "Read the persistent blog memory Markdown file (BLOGGER_MEMORY.md).",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "append_blog_memory",
-        "description": "Append a timestamped update entry to BLOGGER_MEMORY.md.",
+        "name": "get_post",
+        "description": "Retrieve a single Blogger post by numeric post_id or URL path (e.g. '/2026/12/my-post.html'), including drafts and scheduled posts.",
+        "annotations": _ann("Get Post", read_only=True, idempotent=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "entry": {"type": "string", "description": "Markdown text entry to append."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "post_id": {"type": "string", "description": "Numeric Blogger Post ID."},
+                "path": {"type": "string", "description": "Post URL path (alternative to post_id, e.g. '/2026/12/my-post.html')."},
+                "include_body": {"type": "boolean", "default": True, "description": "Include full HTML content."},
+                "verbose": {"type": "boolean", "default": False, "description": "Include author, comment count, and custom metadata."},
             },
-            "required": ["entry"],
+            "additionalProperties": False,
         },
     },
     {
-        "name": "update_blog_memory",
-        "description": "Replace BLOGGER_MEMORY.md with new content (automatically saves a .bak backup of the previous file).",
+        "name": "create_post",
+        "description": "Create a new Blogger post safely. Defaults to is_draft=true so unfinished articles are never published accidentally unless is_draft=false or publish_date_iso is passed. Supports dry_run=true.",
+        "annotations": _ann("Create Post", read_only=False, destructive=False, idempotent=False),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "content": {"type": "string", "description": "Full Markdown content to write."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "title": {"type": "string", "minLength": 1, "description": "Post title."},
+                "html_content": {"type": "string", "minLength": 1, "description": "Full HTML body of the post."},
+                "labels": {"type": "array", "items": {"type": "string"}, "description": "Optional array of post labels/tags."},
+                "is_draft": {"type": "boolean", "default": True, "description": "Save safely as DRAFT (default: true). Set false only to publish live immediately."},
+                "publish_date_iso": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "Optional RFC 3339 / ISO-8601 timestamp (e.g. '2026-12-15T10:00:00+06:00') to schedule the post.",
+                },
+                "custom_meta_data": {"type": "string", "maxLength": 150, "description": "Optional SEO Search Description (up to 150 chars)."},
+                "reader_comments": {
+                    "type": "string",
+                    "enum": ["ALLOW", "DONT_ALLOW_SHOW_EXISTING", "DONT_ALLOW_HIDE_EXISTING"],
+                    "description": "Optional comment policy.",
+                },
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview the API payload without creating a post."},
             },
-            "required": ["content"],
+            "required": ["title", "html_content"],
+            "additionalProperties": False,
         },
     },
+    {
+        "name": "update_post",
+        "description": "Safely patch an existing Blogger post via partial PATCH so omitted fields (title, html_content, labels, published, custom_meta_data) are never wiped. Supports dry_run=true.",
+        "annotations": _ann("Update Post (Partial Patch)", read_only=False, destructive=False, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "post_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Post ID to update."},
+                "title": {"type": "string", "minLength": 1, "description": "Updated post title (omit to keep current title)."},
+                "html_content": {"type": "string", "minLength": 1, "description": "Updated HTML body (omit to keep current HTML)."},
+                "labels": {"type": "array", "items": {"type": "string"}, "description": "Updated label list (omit to keep current labels)."},
+                "published": {"type": "string", "format": "date-time", "description": "Updated RFC 3339 / ISO-8601 timestamp."},
+                "custom_meta_data": {"type": "string", "maxLength": 150, "description": "Updated SEO Search Description."},
+                "reader_comments": {
+                    "type": "string",
+                    "enum": ["ALLOW", "DONT_ALLOW_SHOW_EXISTING", "DONT_ALLOW_HIDE_EXISTING"],
+                    "description": "Updated comment policy.",
+                },
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview which fields would be patched without modifying Blogger."},
+            },
+            "required": ["post_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "publish_post",
+        "description": "Publish a draft post immediately, or schedule it for a future RFC 3339 / ISO-8601 publish_date_iso. Supports dry_run=true.",
+        "annotations": _ann("Publish or Schedule Post", read_only=False, destructive=False, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "post_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Post ID."},
+                "publish_date_iso": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "Optional future RFC 3339 / ISO-8601 timestamp to schedule instead of publishing immediately.",
+                },
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview publish action without calling the API."},
+            },
+            "required": ["post_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "revert_post_to_draft",
+        "description": "Unpublish a LIVE or SCHEDULED post back to safe DRAFT status without deleting its content. Supports dry_run=true.",
+        "annotations": _ann("Revert Post to Draft", read_only=False, destructive=False, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "post_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Post ID."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview revert action without calling the API."},
+            },
+            "required": ["post_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "delete_post",
+        "description": "Delete a Blogger post (or move to trash with use_trash=true). Requires explicit confirm=true unless dry_run=true.",
+        "annotations": _ann("Delete Post", read_only=False, destructive=True, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "post_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Post ID to delete."},
+                "use_trash": {"type": "boolean", "default": False, "description": "Move post to Blogger trash instead of permanent deletion."},
+                "confirm": {"type": "boolean", "default": False, "description": "Must be set to true to execute deletion."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview delete request without deleting anything."},
+            },
+            "required": ["post_id"],
+            "additionalProperties": False,
+        },
+    },
+    # --- Page Management ---
+    {
+        "name": "list_pages",
+        "description": "List static Blogger pages (e.g. About, Contact, Privacy Policy) with status filter and pagination.",
+        "annotations": _ann("List Pages", read_only=True, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "status": {"type": "string", "enum": ["all", "live", "draft"], "default": "all", "description": "Filter pages by status."},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Maximum pages to return."},
+                "page_token": {"type": "string", "description": "Pagination token."},
+                "include_body": {"type": "boolean", "default": False, "description": "Include full HTML content."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_page",
+        "description": "Retrieve a single Blogger static page by numeric page_id.",
+        "annotations": _ann("Get Page", read_only=True, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "page_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Page ID."},
+                "include_body": {"type": "boolean", "default": True, "description": "Include full HTML content."},
+            },
+            "required": ["page_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "create_page",
+        "description": "Create a new Blogger static page. Defaults to is_draft=true for safety. Supports dry_run=true.",
+        "annotations": _ann("Create Page", read_only=False, destructive=False, idempotent=False),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "title": {"type": "string", "minLength": 1, "description": "Static page title."},
+                "html_content": {"type": "string", "minLength": 1, "description": "Full HTML body of the page."},
+                "is_draft": {"type": "boolean", "default": True, "description": "Save safely as DRAFT (default: true)."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview page creation without calling the API."},
+            },
+            "required": ["title", "html_content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "update_page",
+        "description": "Safely patch an existing Blogger static page via partial PATCH so omitted fields are preserved. Supports dry_run=true.",
+        "annotations": _ann("Update Page", read_only=False, destructive=False, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "page_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Page ID."},
+                "title": {"type": "string", "minLength": 1, "description": "Updated page title (omit to keep current)."},
+                "html_content": {"type": "string", "minLength": 1, "description": "Updated HTML body (omit to keep current)."},
+                "publish": {"type": "boolean", "description": "Set true to publish a draft page."},
+                "revert": {"type": "boolean", "description": "Set true to revert a live page to draft."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview PATCH fields without modifying Blogger."},
+            },
+            "required": ["page_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "delete_page",
+        "description": "Delete a Blogger static page. Requires explicit confirm=true unless dry_run=true.",
+        "annotations": _ann("Delete Page", read_only=False, destructive=True, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "page_id": {"type": "string", "minLength": 1, "description": "Numeric Blogger Page ID to delete."},
+                "use_trash": {"type": "boolean", "default": False, "description": "Move page to Blogger trash instead of permanent deletion."},
+                "confirm": {"type": "boolean", "default": False, "description": "Must be set to true to execute deletion."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview delete request without deleting anything."},
+            },
+            "required": ["page_id"],
+            "additionalProperties": False,
+        },
+    },
+    # --- Content Utilities ---
+    {
+        "name": "list_labels",
+        "description": "Aggregate all labels/categories across Blogger posts with post frequency counts to maintain consistent SEO taxonomy.",
+        "annotations": _ann("List Aggregated Labels", read_only=True, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "status": {"type": "string", "enum": ["all", "live", "draft", "scheduled"], "default": "all", "description": "Post statuses to scan."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_comments",
+        "description": "Read-only moderation view listing comments for a specific post_id or across the entire blog.",
+        "annotations": _ann("List Comments", read_only=True, idempotent=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "post_id": {"type": "string", "description": "Optional numeric Post ID (omit to list blog-wide comments)."},
+                "status": {"type": "string", "enum": ["live", "pending", "spam", "emptied"], "default": "live", "description": "Comment moderation status."},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Maximum comments to return."},
+                "page_token": {"type": "string", "description": "Pagination token."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    # --- Legacy Backward-Compatible Aliases ---
     {
         "name": "create_blogger_post",
         "description": "Create a new Google Blogger draft post (or immediately schedule it with publish_date_iso) and return Post ID and Edit URL.",
+        "annotations": _ann("Create Blogger Post (Draft/Schedule)", read_only=False, destructive=False, idempotent=False),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "title": {"type": "string", "description": "Post title."},
-                "html_content": {"type": "string", "description": "Complete HTML body of the post."},
-                "labels": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of Blogger labels/tags.",
-                },
-                "publish_date_iso": {
-                    "type": "string",
-                    "description": "Optional RFC 3339 ISO-8601 timestamp (e.g., 2026-12-15T10:00:00+06:00) to schedule immediately.",
-                },
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "title": {"type": "string", "minLength": 1, "description": "Post title."},
+                "html_content": {"type": "string", "minLength": 1, "description": "Complete HTML body of the post."},
+                "labels": {"type": "array", "items": {"type": "string"}, "description": "Optional list of Blogger labels/tags."},
+                "publish_date_iso": {"type": "string", "format": "date-time", "description": "Optional RFC 3339 ISO-8601 timestamp to schedule immediately."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview creation without calling the API."},
             },
             "required": ["title", "html_content"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "schedule_blogger_post",
         "description": "Schedule an existing Blogger draft post for a specific future ISO-8601 timestamp.",
+        "annotations": _ann("Schedule Blogger Draft", read_only=False, destructive=False, idempotent=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "post_id": {"type": "string", "description": "Blogger numeric Post ID."},
-                "publish_date_iso": {
-                    "type": "string",
-                    "description": "RFC 3339 ISO-8601 schedule timestamp (e.g., 2026-12-15T10:00:00+06:00).",
-                },
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "post_id": {"type": "string", "minLength": 1, "description": "Blogger numeric Post ID."},
+                "publish_date_iso": {"type": "string", "format": "date-time", "description": "RFC 3339 ISO-8601 schedule timestamp."},
             },
             "required": ["post_id", "publish_date_iso"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "list_recent_posts",
-        "description": "List recent LIVE, DRAFT, and SCHEDULED Blogger posts with Post ID, date, URL, and status.",
+        "description": "List recent LIVE, DRAFT, and SCHEDULED Blogger posts as a concise bulleted summary.",
+        "annotations": _ann("List Recent Posts", read_only=True, idempotent=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "max_results": {"type": "integer", "default": 5, "description": "Maximum number of posts to return."},
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5, "description": "Maximum number of posts to return."},
             },
+            "additionalProperties": False,
+        },
+    },
+    # --- CDN Media, Persistent Memory & Social Audit ---
+    {
+        "name": "upload_image",
+        "description": "Strip C2PA/JUMBF, XMP, and EXIF metadata from a local PNG/JPEG/WebP/SVG image, upload it to GitHub, return its jsDelivr CDN URL, and optionally delete the local file.",
+        "annotations": _ann("Upload Cleaned Image to CDN", read_only=False, destructive=False, idempotent=False),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "image_path": {"type": "string", "minLength": 1, "description": "Absolute or relative path to the local image file."},
+                "delete_after_upload": {"type": "boolean", "default": True, "description": "Delete the local source image after a successful upload."},
+            },
+            "required": ["image_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "upload_svg_diagram",
+        "description": "Clean comments and <metadata> from raw SVG markup, upload it to GitHub, and return a fast jsDelivr CDN URL.",
+        "annotations": _ann("Upload SVG Diagram to CDN", read_only=False, destructive=False, idempotent=False),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "svg_code": {"type": "string", "minLength": 10, "description": "Raw <svg>...</svg> markup."},
+                "filename": {"type": "string", "minLength": 1, "description": "Target SVG filename (e.g. diagram.svg)."},
+            },
+            "required": ["svg_code", "filename"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "read_blog_memory",
+        "description": "Read the persistent blog memory Markdown file (BLOGGER_MEMORY.md).",
+        "annotations": _ann("Read Blog Memory", read_only=True, idempotent=True, open_world=False),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "append_blog_memory",
+        "description": "Append a timestamped update entry to BLOGGER_MEMORY.md.",
+        "annotations": _ann("Append Blog Memory", read_only=False, destructive=False, idempotent=False, open_world=False),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"entry": {"type": "string", "minLength": 1, "description": "Markdown text entry to append."}},
+            "required": ["entry"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "update_blog_memory",
+        "description": "Replace BLOGGER_MEMORY.md with new content (automatically saves a .bak backup of the previous file).",
+        "annotations": _ann("Replace Blog Memory", read_only=False, destructive=False, idempotent=True, open_world=False),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"content": {"type": "string", "minLength": 1, "description": "Full Markdown content to write."}},
+            "required": ["content"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "get_unshared_fb_posts",
         "description": "Fetch LIVE and/or SCHEDULED Blogger posts not yet recorded in fb_shared.json, sorted chronologically with featured image URL and excerpt.",
+        "annotations": _ann("Get Unshared Social Posts", read_only=True, idempotent=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "limit": {"type": "integer", "default": 50, "description": "Maximum number of unshared posts to return (1-100)."},
-                "status_filter": {
-                    "type": "string",
-                    "enum": ["ALL", "LIVE", "SCHEDULED"],
-                    "default": "ALL",
-                    "description": "Filter by Blogger post status.",
-                },
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50, "description": "Maximum unshared posts to return (1-100)."},
+                "status_filter": {"type": "string", "enum": ["ALL", "LIVE", "SCHEDULED"], "default": "ALL", "description": "Filter by post status."},
             },
+            "additionalProperties": False,
         },
     },
     {
         "name": "audit_fb_blogger_urls",
-        "description": "Audit a list of social post URLs against active Blogger posts and live HTTP 404/410 checks to distinguish active posts (KEEP_ACTIVE_BLOGGER), dead/deleted posts (DELETE_DEAD_BLOGGER_POST), and non-blog URLs (KEEP_NON_BLOGGER).",
+        "description": "Audit social post URLs against active Blogger posts and live HTTP 404/410 checks to distinguish active posts (KEEP_ACTIVE_BLOGGER), dead posts (DELETE_DEAD_BLOGGER_POST), and non-blog URLs (KEEP_NON_BLOGGER).",
+        "annotations": _ann("Audit Social Blogger URLs", read_only=True, idempotent=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "urls": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "List of URLs extracted from social media posts to verify.",
-                },
+                "blog_id": {"type": "string", "description": "Optional numeric Blog ID override."},
+                "urls": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}, "description": "List of URLs to audit."},
             },
             "required": ["urls"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "download_image_for_fb",
         "description": "Download a raster featured image (JPG/PNG/WebP), strip its metadata, and save it to the local fb_tmp directory for native social photo posting.",
+        "annotations": _ann("Download Cleaned Image for Social", read_only=False, destructive=False, idempotent=False),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "image_url": {"type": "string", "description": "Public http/https URL of the raster image."},
+                "image_url": {"type": "string", "minLength": 8, "description": "Public http/https URL of the raster image."},
                 "filename": {"type": "string", "description": "Optional local filename override."},
             },
             "required": ["image_url"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "mark_fb_shared",
         "description": "Record a shared/scheduled Blogger Post ID in fb_shared.json to prevent duplicate sharing and optionally delete its temporary local image.",
+        "annotations": _ann("Mark Post Shared on Social", read_only=False, destructive=False, idempotent=True, open_world=False),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "post_id": {"type": "string", "description": "Blogger numeric Post ID."},
+                "post_id": {"type": "string", "minLength": 1, "description": "Blogger numeric Post ID."},
                 "title": {"type": "string", "description": "Post title."},
                 "blog_url": {"type": "string", "description": "Canonical Blogger post URL."},
                 "fb_scheduled_time": {"type": "string", "description": "Scheduled or published social timestamp."},
                 "cleanup_image_path": {"type": "string", "description": "Optional temporary local image path to delete."},
             },
             "required": ["post_id"],
+            "additionalProperties": False,
         },
     },
 ]
@@ -992,7 +2039,8 @@ def serve_stdio() -> None:
             continue
         try:
             req = json.loads(line)
-        except Exception:
+        except Exception as err:
+            log_stderr(f"Ignored malformed JSON-RPC input line: {err}")
             continue
         resp = srv.handle_jsonrpc(req)
         if resp is not None:
@@ -1010,8 +2058,7 @@ def serve_http(host: str, port: int, api_key: str = "") -> None:
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):
-            sys.stderr.write(f"[msa-blogger-mcp] {self.address_string()} - {fmt % args}\n")
-            sys.stderr.flush()
+            log_stderr(f"{self.address_string()} - {fmt % args}")
 
         def _send_cors(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -1173,13 +2220,10 @@ def serve_http(host: str, port: int, api_key: str = "") -> None:
             self._write_json(404, {"error": f"Unsupported endpoint: {parsed.path}"})
 
     httpd = ThreadingHTTPServer((host, port), MCPHTTPHandler)
-    sys.stderr.write(
-        f"msa-blogger-mcp v{__version__} listening on http://{host}:{port}\n"
-        f"  Streamable HTTP: http://{host}:{port}/mcp\n"
-        f"  Legacy SSE:      http://{host}:{port}/sse\n"
-        f"  Health Check:    http://{host}:{port}/health\n"
+    log_stderr(
+        f"v{__version__} listening on http://{host}:{port} "
+        f"(Streamable HTTP: /mcp | Legacy SSE: /sse | Health: /health)"
     )
-    sys.stderr.flush()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -1188,12 +2232,32 @@ def serve_http(host: str, port: int, api_key: str = "") -> None:
         httpd.server_close()
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Route `msa-blogger-mcp auth ...` subcommand directly to the 2-minute OAuth setup wizard
+    if raw_argv and raw_argv[0] == "auth":
+        auth_cli_main(raw_argv[1:], prog="msa-blogger-mcp auth")
+        return
+
+    if "--setup" in raw_argv:
+        cleaned = [a for a in raw_argv if a != "--setup"]
+        auth_cli_main(cleaned, prog="msa-blogger-mcp --setup")
+        return
+
     parser = argparse.ArgumentParser(
         prog="msa-blogger-mcp",
-        description="Universal Model Context Protocol (MCP) server for Google Blogger automation.",
+        description=(
+            "Production-grade Model Context Protocol (MCP) server for Google Blogger API v3.\n"
+            "Run `msa-blogger-mcp auth` (or `--setup`) for 2-minute interactive Google OAuth2 setup."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--setup",
+        action="store_true",
+        help="Run guided 2-minute Google OAuth2 setup and save 0600 credentials in ~/.config/msa-blogger-mcp/.",
+    )
     parser.add_argument(
         "--transport",
         choices=["stdio", "http", "sse"],
@@ -1216,7 +2280,7 @@ def main() -> None:
         default="",
         help="Optional Bearer API key for http/sse transport (or set MCP_API_KEY env var).",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(raw_argv)
 
     if args.transport in ("http", "sse"):
         serve_http(args.host, args.port, api_key=args.api_key)

@@ -8,7 +8,11 @@ const STORAGE_KEYS = {
   FB_SHARED: "msa_blogger_fb_shared",
 };
 
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
+const API_BASE = "https://www.googleapis.com/blogger/v3";
+const RETRYABLE_CODES = new Set([429, 500, 502, 503, 504]);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function nowStamp(compact = false) {
   const d = new Date();
@@ -22,8 +26,7 @@ function bytesToBase64(bytes) {
   let binary = "";
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode.apply(null, slice);
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
   }
   return btoa(binary);
 }
@@ -31,9 +34,7 @@ function bytesToBase64(bytes) {
 function base64ToBytes(b64) {
   const bin = atob(b64.replace(/\s+/g, ""));
   const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    out[i] = bin.charCodeAt(i);
-  }
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
 
@@ -65,13 +66,8 @@ function asciiAt(bytes, offset, len) {
 
 function stripImageMetadata(data) {
   const n = data.length;
-  // PNG
   if (n >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) {
-    const keep = new Set([
-      "IHDR", "PLTE", "IDAT", "IEND",
-      "tRNS", "gAMA", "cHRM", "sRGB", "iCCP", "bKGD", "pHYs",
-      "acTL", "fcTL", "fdAT",
-    ]);
+    const keep = new Set(["IHDR", "PLTE", "IDAT", "IEND", "tRNS", "gAMA", "cHRM", "sRGB", "iCCP", "bKGD", "pHYs", "acTL", "fcTL", "fdAT"]);
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const chunks = [data.subarray(0, 8)];
     let pos = 8;
@@ -87,7 +83,6 @@ function stripImageMetadata(data) {
     return concatChunks(chunks);
   }
 
-  // JPEG
   if (n >= 2 && data[0] === 0xff && data[1] === 0xd8) {
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const chunks = [new Uint8Array([0xff, 0xd8])];
@@ -97,43 +92,25 @@ function stripImageMetadata(data) {
       while (pos < n && data[pos] === 0xff) pos++;
       if (pos >= n) break;
       const marker = data[pos++];
-      if (marker === 0xd9) {
-        chunks.push(new Uint8Array([0xff, 0xd9]));
-        break;
-      }
-      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
-        chunks.push(new Uint8Array([0xff, marker]));
-        continue;
-      }
-      if (marker === 0xda) {
-        chunks.push(new Uint8Array([0xff, 0xda]));
-        chunks.push(data.subarray(pos));
-        break;
-      }
+      if (marker === 0xd9) { chunks.push(new Uint8Array([0xff, 0xd9])); break; }
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { chunks.push(new Uint8Array([0xff, marker])); continue; }
+      if (marker === 0xda) { chunks.push(new Uint8Array([0xff, 0xda])); chunks.push(data.subarray(pos)); break; }
       if (pos + 2 > n) return data;
       const segLen = dv.getUint16(pos, false);
       const segEnd = pos + segLen;
       if (segLen < 2 || segEnd > n) return data;
-
       let strip = false;
-      if (marker === 0xfe) {
-        strip = true;
-      } else if (marker === 0xe2) {
+      if (marker === 0xfe) strip = true;
+      else if (marker === 0xe2) {
         const prefix = segEnd - (pos + 2) >= 12 ? asciiAt(data, pos + 2, 12) : "";
         if (prefix !== "ICC_PROFILE\x00") strip = true;
-      } else if (marker >= 0xe1 && marker <= 0xef && marker !== 0xee) {
-        strip = true;
-      }
-      if (!strip) {
-        chunks.push(new Uint8Array([0xff, marker]));
-        chunks.push(data.subarray(pos, segEnd));
-      }
+      } else if (marker >= 0xe1 && marker <= 0xef && marker !== 0xee) strip = true;
+      if (!strip) { chunks.push(new Uint8Array([0xff, marker])); chunks.push(data.subarray(pos, segEnd)); }
       pos = segEnd;
     }
     return concatChunks(chunks);
   }
 
-  // WebP
   if (n >= 12 && asciiAt(data, 0, 4) === "RIFF" && asciiAt(data, 8, 4) === "WEBP") {
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const stripChunks = new Set(["EXIF", "XMP ", "C2PA", "JUMB"]);
@@ -150,9 +127,7 @@ function stripImageMetadata(data) {
           const copy = new Uint8Array(data.subarray(pos, chunkEnd));
           copy[8] &= ~0x0c;
           bodyParts.push(copy);
-        } else {
-          bodyParts.push(data.subarray(pos, chunkEnd));
-        }
+        } else bodyParts.push(data.subarray(pos, chunkEnd));
       }
       pos = chunkEnd;
     }
@@ -163,14 +138,12 @@ function stripImageMetadata(data) {
     header.set(utf8ToBytes("WEBP"), 8);
     return concatChunks([header, body]);
   }
-
   return data;
 }
 
 function cleanSvgCode(svgText) {
   let out = String(svgText || "").trim();
-  out = out.replace(/<!--[\s\S]*?-->/g, "");
-  out = out.replace(/<metadata\b[^>]*>[\s\S]*?<\/metadata>/gi, "");
+  out = out.replace(/<!--[\s\S]*?-->/g, "").replace(/<metadata\b[^>]*>[\s\S]*?<\/metadata>/gi, "");
   if (!/xmlns\s*=\s*["']http:\/\/www\.w3\.org\/2000\/svg["']/i.test(out)) {
     out = out.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
   }
@@ -187,21 +160,17 @@ function decodeHtmlEntities(str) {
     .replace(/&#39;/gi, "'");
 }
 
-function extractPostMediaAndSummary(htmlContent) {
+function extractPostMediaAndSummary(htmlContent, maxChars = 600) {
   const htmlStr = String(htmlContent || "");
   const imgs = [];
   const imgRe = /<img[^>]+src=["']([^"']+)["']/gi;
   let m;
-  while ((m = imgRe.exec(htmlStr)) !== null) {
-    imgs.push(m[1]);
-  }
+  while ((m = imgRe.exec(htmlStr)) !== null) imgs.push(m[1]);
   let featuredImg = "";
   let isSvg = false;
   for (const u of imgs) {
-    const cleanU = u.split("?")[0].toLowerCase();
-    if (/\.(jpg|jpeg|png|webp)$/.test(cleanU)) {
+    if (/\.(jpg|jpeg|png|webp)$/.test(u.split("?")[0].toLowerCase())) {
       featuredImg = u;
-      isSvg = false;
       break;
     }
   }
@@ -209,11 +178,55 @@ function extractPostMediaAndSummary(htmlContent) {
     featuredImg = imgs[0];
     isSvg = featuredImg.split("?")[0].toLowerCase().endsWith(".svg");
   }
-
-  let clean = htmlStr.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
-  clean = clean.replace(/<[^>]+>/g, " ");
+  let clean = htmlStr.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ");
   clean = decodeHtmlEntities(clean).replace(/\s+/g, " ").trim();
-  return { featuredImg, isSvg, excerpt: clean.slice(0, 600) };
+  return { featuredImg, isSvg, excerpt: clean.slice(0, maxChars) };
+}
+
+function compactPost(p, includeBody = false, verbose = false, blogId = "") {
+  const pid = String(p.id || "");
+  const bid = String((p.blog && p.blog.id) || blogId || "");
+  const content = String(p.content || "");
+  const { featuredImg, excerpt } = extractPostMediaAndSummary(content, 280);
+  const item = {
+    id: pid,
+    status: p.status || "LIVE",
+    title: p.title || "",
+    url: p.url || "",
+    published: p.published || "",
+    updated: p.updated || "",
+    labels: p.labels || [],
+  };
+  if (bid && pid) item.edit_url = `https://www.blogger.com/blog/post/edit/${bid}/${pid}`;
+  if (featuredImg) item.featured_image = featuredImg;
+  if (includeBody) item.html_content = content;
+  else if (excerpt) item.excerpt = excerpt;
+  if (verbose) {
+    item.author = (p.author && p.author.displayName) || "";
+    item.comments_count = Number((p.replies && p.replies.totalItems) || 0);
+    item.reader_comments = p.readerComments || "";
+    if (p.customMetaData !== undefined) item.custom_meta_data = p.customMetaData;
+  }
+  return item;
+}
+
+function compactPage(pg, includeBody = false, blogId = "") {
+  const pgId = String(pg.id || "");
+  const bid = String((pg.blog && pg.blog.id) || blogId || "");
+  const content = String(pg.content || "");
+  const { excerpt } = extractPostMediaAndSummary(content, 240);
+  const item = {
+    id: pgId,
+    status: pg.status || "LIVE",
+    title: pg.title || "",
+    url: pg.url || "",
+    published: pg.published || "",
+    updated: pg.updated || "",
+  };
+  if (bid && pgId) item.edit_url = `https://www.blogger.com/blog/page/edit/${bid}/${pgId}`;
+  if (includeBody) item.html_content = content;
+  else if (excerpt) item.excerpt = excerpt;
+  return item;
 }
 
 function normalizeBlogUrl(rawUrl) {
@@ -221,7 +234,7 @@ function normalizeBlogUrl(rawUrl) {
   if (!/^https?:\/\//i.test(u)) u = "https://" + u;
   const parsed = new URL(u);
   const host = parsed.hostname.toLowerCase();
-  let path = decodeURIComponent(parsed.pathname || "/").replace(/\/+$/, "") || "/";
+  const path = decodeURIComponent(parsed.pathname || "/").replace(/\/+$/, "") || "/";
   return { cleanUrl: `https://${host}${path}`, host, path };
 }
 
@@ -231,11 +244,52 @@ function parseDotEnv(text) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#") || !line.includes("=")) continue;
     const idx = line.indexOf("=");
-    const k = line.slice(0, idx).trim();
-    const v = line.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
-    out[k] = v;
+    out[line.slice(0, idx).trim()] = line.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
   }
   return out;
+}
+
+function formatGoogleError(status, rawText, context = "") {
+  const low = String(rawText || "").toLowerCase();
+  const pfx = context ? `${context}: ` : "";
+  if (low.includes("invalid_grant")) {
+    return `${pfx}Google OAuth refresh token expired or revoked. Re-run blogger_configure with a fresh refresh_token.`;
+  }
+  if (status === 403 && (low.includes("accessnotconfigured") || low.includes("has not been used"))) {
+    return `${pfx}Blogger API v3 is not enabled in Google Cloud Console. Enable it at https://console.cloud.google.com/apis/library/blogger.googleapis.com.`;
+  }
+  if (status === 404) {
+    return `${pfx}Resource not found on Blogger (HTTP 404). Call list_blogs, list_posts, or list_pages to verify the ID.`;
+  }
+  if (status === 429) {
+    return `${pfx}Google Blogger API rate limit reached (HTTP 429) after retries. Wait 60 seconds and retry.`;
+  }
+  return `${pfx}Google API error (HTTP ${status}): ${String(rawText || "").slice(0, 300)}`;
+}
+
+async function fetchWithRetry(url, init = {}, maxRetries = 3) {
+  let attempt = 0;
+  while (attempt <= maxRetries) {
+    try {
+      const resp = await fetch(url, init);
+      if (RETRYABLE_CODES.has(resp.status) && attempt < maxRetries) {
+        const ra = Number(resp.headers.get("retry-after") || 0);
+        const delayMs = ra > 0 ? Math.min(ra * 1000, 15000) : Math.round(600 * Math.pow(2, attempt) + Math.random() * 150);
+        await sleep(delayMs);
+        attempt++;
+        continue;
+      }
+      return resp;
+    } catch (err) {
+      if (attempt < maxRetries) {
+        await sleep(Math.round(600 * Math.pow(2, attempt)));
+        attempt++;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error("Request failed after retries.");
 }
 
 async function getConfig() {
@@ -252,31 +306,36 @@ async function getConfig() {
   };
 }
 
-async function getAccessToken() {
+async function resolveBlogId(args) {
+  const cfg = await getConfig();
+  const bid = String((args && args.blog_id) || cfg.blog_id || "").trim();
+  if (!bid) {
+    throw new Error("BLOGGER_BLOG_ID is not configured. Call list_blogs to discover your Blog ID, then blogger_configure.");
+  }
+  return bid;
+}
+
+async function getAccessToken(forceRefresh = false) {
   const res = await chrome.storage.local.get([STORAGE_KEYS.TOKEN]);
   const tok = res[STORAGE_KEYS.TOKEN];
   if (!tok || !tok.client_id || !tok.client_secret || !tok.refresh_token) {
-    throw new Error(
-      "Google Blogger OAuth credentials are not configured. Call blogger_configure with client_id/client_secret/refresh_token or import_from_dir."
-    );
+    throw new Error("Google Blogger OAuth credentials are not configured. Call blogger_configure first.");
   }
   const nowSec = Date.now() / 1000;
-  if (!tok.access_token || nowSec >= (Number(tok.expires_at) || 0)) {
+  if (forceRefresh || !tok.access_token || nowSec >= (Number(tok.expires_at) || 0)) {
     const form = new URLSearchParams({
       client_id: tok.client_id,
       client_secret: tok.client_secret,
       refresh_token: tok.refresh_token,
       grant_type: "refresh_token",
     });
-    const resp = await fetch(tok.token_uri || "https://oauth2.googleapis.com/token", {
+    const resp = await fetchWithRetry(tok.token_uri || "https://oauth2.googleapis.com/token", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: form.toString(),
     });
     const txt = await resp.text();
-    if (!resp.ok) {
-      throw new Error(`OAuth token refresh failed (${resp.status}): ${txt}`);
-    }
+    if (!resp.ok) throw new Error(formatGoogleError(resp.status, txt, "OAuth token refresh"));
     const fresh = JSON.parse(txt);
     tok.access_token = fresh.access_token;
     tok.expires_at = nowSec + Number(fresh.expires_in || 3600) - 60;
@@ -285,23 +344,39 @@ async function getAccessToken() {
   return tok.access_token;
 }
 
-async function fetchAllBloggerPosts(statusQuery = "status=LIVE&status=SCHEDULED", fetchBodies = false, maxPages = 15) {
-  const cfg = await getConfig();
-  if (!cfg.blog_id) throw new Error("BLOGGER_BLOG_ID is not configured. Call blogger_configure first.");
-  const token = await getAccessToken();
+async function bloggerApi(method, path, payload = undefined, context = "Blogger API") {
+  let token = await getAccessToken(false);
+  for (const refreshed of [false, true]) {
+    const headers = { Authorization: `Bearer ${token}` };
+    const init = { method, headers };
+    if (payload !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(payload);
+    }
+    const resp = await fetchWithRetry(`${API_BASE}${path}`, init);
+    const txt = await resp.text();
+    if (resp.status === 401 && !refreshed) {
+      token = await getAccessToken(true);
+      continue;
+    }
+    if (resp.ok) {
+      return txt.trim() ? JSON.parse(txt) : {};
+    }
+    throw new Error(formatGoogleError(resp.status, txt, context));
+  }
+  throw new Error("Unauthorized (HTTP 401)");
+}
+
+async function fetchAllBloggerPosts(blogId, statusQuery = "status=LIVE&status=SCHEDULED", fetchBodies = false, maxPages = 15) {
   const items = [];
   let pageToken = null;
   let pages = 0;
   const fbStr = fetchBodies ? "true" : "false";
-
   while (pages < maxPages) {
     pages++;
-    let url = `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(cfg.blog_id)}/posts?maxResults=50&fetchBodies=${fbStr}&${statusQuery}`;
-    if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
-    const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-    const txt = await resp.text();
-    if (!resp.ok) throw new Error(`Blogger fetch error (${resp.status}): ${txt}`);
-    const payload = JSON.parse(txt);
+    let path = `/blogs/${encodeURIComponent(blogId)}/posts?maxResults=50&fetchBodies=${fbStr}&${statusQuery}&view=ADMIN`;
+    if (pageToken) path += `&pageToken=${encodeURIComponent(pageToken)}`;
+    const payload = await bloggerApi("GET", path, undefined, "Fetch posts");
     if (Array.isArray(payload.items)) items.push(...payload.items);
     pageToken = payload.nextPageToken || null;
     if (!pageToken) break;
@@ -315,9 +390,7 @@ async function uploadBytesToGitHub(rawBytes, safeName, commitMsg) {
     throw new Error("github_token and github_repo must be configured via blogger_configure first.");
   }
   const remotePath = `images/${nowStamp(true)}_${safeName}`;
-  const encoded = bytesToBase64(rawBytes);
-  const apiUrl = `https://api.github.com/repos/${cfg.github_repo}/contents/${remotePath}`;
-  const resp = await fetch(apiUrl, {
+  const resp = await fetchWithRetry(`https://api.github.com/repos/${cfg.github_repo}/contents/${remotePath}`, {
     method: "PUT",
     headers: {
       Authorization: `Bearer ${cfg.github_token}`,
@@ -328,7 +401,7 @@ async function uploadBytesToGitHub(rawBytes, safeName, commitMsg) {
     },
     body: JSON.stringify({
       message: commitMsg,
-      content: encoded,
+      content: bytesToBase64(rawBytes),
       branch: cfg.github_branch,
     }),
   });
@@ -344,14 +417,8 @@ async function handleTool(tool, args) {
 
   if (tool === "blogger_status") {
     const cfg = await getConfig();
-    const store = await chrome.storage.local.get([
-      STORAGE_KEYS.TOKEN,
-      STORAGE_KEYS.MEMORY,
-      STORAGE_KEYS.FB_SHARED,
-    ]);
+    const store = await chrome.storage.local.get([STORAGE_KEYS.TOKEN, STORAGE_KEYS.MEMORY, STORAGE_KEYS.FB_SHARED]);
     const tok = store[STORAGE_KEYS.TOKEN] || {};
-    const mem = String(store[STORAGE_KEYS.MEMORY] || "");
-    const shared = store[STORAGE_KEYS.FB_SHARED] || {};
     return {
       version: VERSION,
       blog_id_set: Boolean(cfg.blog_id),
@@ -361,44 +428,38 @@ async function handleTool(tool, args) {
       github_repo: cfg.github_repo || null,
       github_branch: cfg.github_branch,
       blog_domains: cfg.blog_domains,
-      memory_chars: mem.length,
-      fb_shared_count: Object.keys(shared).length,
+      memory_chars: String(store[STORAGE_KEYS.MEMORY] || "").length,
+      fb_shared_count: Object.keys(store[STORAGE_KEYS.FB_SHARED] || {}).length,
     };
   }
 
   if (tool === "blogger_configure") {
-    const store = await chrome.storage.local.get([
-      STORAGE_KEYS.CONFIG,
-      STORAGE_KEYS.TOKEN,
-      STORAGE_KEYS.MEMORY,
-      STORAGE_KEYS.FB_SHARED,
-    ]);
+    const store = await chrome.storage.local.get([STORAGE_KEYS.CONFIG, STORAGE_KEYS.TOKEN]);
     const cfg = Object.assign({}, store[STORAGE_KEYS.CONFIG] || {});
     const tok = Object.assign({}, store[STORAGE_KEYS.TOKEN] || {});
     const imported = [];
 
     if (typeof a.import_from_dir === "string" && a.import_from_dir.trim()) {
       const base = a.import_from_dir.trim().replace(/\/+$/, "");
-      try {
-        const envTxt = await chrome.antigem.readFile({ path: `${base}/.env`, encoding: "utf8" });
-        const envMap = parseDotEnv(envTxt);
-        if (envMap.BLOGGER_BLOG_ID) cfg.blog_id = envMap.BLOGGER_BLOG_ID;
-        if (envMap.GITHUB_TOKEN) cfg.github_token = envMap.GITHUB_TOKEN;
-        if (envMap.GITHUB_REPO) cfg.github_repo = envMap.GITHUB_REPO;
-        if (envMap.GITHUB_BRANCH) cfg.github_branch = envMap.GITHUB_BRANCH;
-        if (envMap.BLOGGER_BLOG_DOMAINS) {
-          cfg.blog_domains = envMap.BLOGGER_BLOG_DOMAINS.split(",").map((s) => s.trim()).filter(Boolean);
-        }
-        imported.push(".env");
-      } catch (_) {}
-
+      for (const envFile of [".env", "config.env"]) {
+        try {
+          const envTxt = await chrome.antigem.readFile({ path: `${base}/${envFile}`, encoding: "utf8" });
+          const envMap = parseDotEnv(envTxt);
+          if (envMap.BLOGGER_BLOG_ID) cfg.blog_id = envMap.BLOGGER_BLOG_ID;
+          if (envMap.GITHUB_TOKEN) cfg.github_token = envMap.GITHUB_TOKEN;
+          if (envMap.GITHUB_REPO) cfg.github_repo = envMap.GITHUB_REPO;
+          if (envMap.GITHUB_BRANCH) cfg.github_branch = envMap.GITHUB_BRANCH;
+          if (envMap.BLOGGER_BLOG_DOMAINS) {
+            cfg.blog_domains = envMap.BLOGGER_BLOG_DOMAINS.split(",").map((s) => s.trim()).filter(Boolean);
+          }
+          imported.push(envFile);
+        } catch (_) {}
+      }
       try {
         const tokTxt = await chrome.antigem.readFile({ path: `${base}/token.json`, encoding: "utf8" });
-        const parsedTok = JSON.parse(tokTxt);
-        Object.assign(tok, parsedTok);
+        Object.assign(tok, JSON.parse(tokTxt));
         imported.push("token.json");
       } catch (_) {}
-
       try {
         const memTxt = await chrome.antigem.readFile({ path: `${base}/BLOGGER_MEMORY.md`, encoding: "utf8" });
         if (memTxt.trim()) {
@@ -406,7 +467,6 @@ async function handleTool(tool, args) {
           imported.push("BLOGGER_MEMORY.md");
         }
       } catch (_) {}
-
       try {
         const fbTxt = await chrome.antigem.readFile({ path: `${base}/fb_shared.json`, encoding: "utf8" });
         const parsedFb = JSON.parse(fbTxt);
@@ -433,11 +493,7 @@ async function handleTool(tool, args) {
     if (typeof a.token_uri === "string" && a.token_uri.trim()) tok.token_uri = a.token_uri.trim();
     if (!tok.token_uri) tok.token_uri = "https://oauth2.googleapis.com/token";
 
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.CONFIG]: cfg,
-      [STORAGE_KEYS.TOKEN]: tok,
-    });
-
+    await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: cfg, [STORAGE_KEYS.TOKEN]: tok });
     return {
       saved: true,
       imported_files: imported,
@@ -448,52 +504,384 @@ async function handleTool(tool, args) {
     };
   }
 
-  if (tool === "upload_image") {
-    if (typeof a.image_path !== "string" || !a.image_path.trim()) {
-      throw new Error("image_path is required.");
+  // --- Blog Discovery ---
+  if (tool === "list_blogs") {
+    const data = await bloggerApi("GET", "/users/self/blogs?view=ADMIN", undefined, "List blogs");
+    const blogs = (data.items || []).map((b) => ({
+      blog_id: String(b.id || ""),
+      name: b.name || "",
+      url: b.url || "",
+      status: b.status || "",
+      posts_count: Number((b.posts && b.posts.totalItems) || 0),
+      pages_count: Number((b.pages && b.pages.totalItems) || 0),
+      updated: b.updated || "",
+    }));
+    return { count: blogs.length, blogs };
+  }
+
+  if (tool === "get_blog_info") {
+    const blogUrl = String(a.blog_url || "").trim();
+    let data;
+    if (blogUrl) {
+      data = await bloggerApi("GET", `/blogs/byurl?url=${encodeURIComponent(blogUrl)}&view=ADMIN`, undefined, "Get blog by URL");
+    } else {
+      const bid = await resolveBlogId(a);
+      data = await bloggerApi("GET", `/blogs/${encodeURIComponent(bid)}?view=ADMIN`, undefined, "Get blog info");
     }
+    return {
+      blog_id: String(data.id || ""),
+      name: data.name || "",
+      description: data.description || "",
+      url: data.url || "",
+      published: data.published || "",
+      updated: data.updated || "",
+      posts_count: Number((data.posts && data.posts.totalItems) || 0),
+      pages_count: Number((data.pages && data.pages.totalItems) || 0),
+      locale: data.locale || {},
+    };
+  }
+
+  // --- Post Management ---
+  if (tool === "list_posts") {
+    const bid = await resolveBlogId(a);
+    const stOpt = String(a.status || "all").toLowerCase();
+    const statuses = stOpt === "all" ? ["LIVE", "DRAFT", "SCHEDULED"] : [stOpt.toUpperCase()];
+    const maxR = Math.max(1, Math.min(Number(a.max_results || 10), 50));
+    const incBody = Boolean(a.include_body);
+    const orderBy = String(a.order_by || "published").toLowerCase();
+    const q = [`maxResults=${maxR}`, `fetchBodies=${incBody ? "true" : "false"}`, `orderBy=${encodeURIComponent(orderBy)}`, "view=ADMIN"];
+    for (const st of statuses) q.push(`status=${st}`);
+    if (typeof a.labels === "string" && a.labels.trim()) q.push(`labels=${encodeURIComponent(a.labels.trim())}`);
+    if (typeof a.page_token === "string" && a.page_token.trim()) q.push(`pageToken=${encodeURIComponent(a.page_token.trim())}`);
+    const data = await bloggerApi("GET", `/blogs/${encodeURIComponent(bid)}/posts?${q.join("&")}`, undefined, "List posts");
+    const posts = (data.items || []).map((p) => compactPost(p, incBody, false, bid));
+    const out = { count: posts.length, posts };
+    if (data.nextPageToken) out.next_page_token = data.nextPageToken;
+    return out;
+  }
+
+  if (tool === "search_posts") {
+    const bid = await resolveBlogId(a);
+    const query = String(a.query || "").trim();
+    if (!query) throw new Error("query is required.");
+    const maxR = Math.max(1, Math.min(Number(a.max_results || 10), 50));
+    const incBody = Boolean(a.include_body);
+    const orderBy = String(a.order_by || "published").toLowerCase();
+    const data = await bloggerApi(
+      "GET",
+      `/blogs/${encodeURIComponent(bid)}/posts/search?q=${encodeURIComponent(query)}&orderBy=${encodeURIComponent(orderBy)}&fetchBodies=${incBody ? "true" : "false"}`,
+      undefined,
+      "Search posts"
+    );
+    const posts = (data.items || []).slice(0, maxR).map((p) => compactPost(p, incBody, false, bid));
+    return { query, count: posts.length, posts };
+  }
+
+  if (tool === "get_post") {
+    const bid = await resolveBlogId(a);
+    const pid = String(a.post_id || "").trim();
+    let ppath = String(a.path || "").trim();
+    if (!pid && !ppath) throw new Error("Provide either post_id or path.");
+    const incBody = a.include_body !== false;
+    const verbose = Boolean(a.verbose);
+    let endpoint;
+    if (pid) endpoint = `/blogs/${encodeURIComponent(bid)}/posts/${encodeURIComponent(pid)}?view=ADMIN`;
+    else {
+      if (!ppath.startsWith("/")) ppath = "/" + ppath;
+      endpoint = `/blogs/${encodeURIComponent(bid)}/posts/bypath?path=${encodeURIComponent(ppath)}&view=ADMIN`;
+    }
+    const data = await bloggerApi("GET", endpoint, undefined, "Get post");
+    return compactPost(data, incBody, verbose, bid);
+  }
+
+  if (tool === "create_post") {
+    const bid = await resolveBlogId(a);
+    if (!a.title || !a.html_content) throw new Error("title and html_content are required.");
+    const isDraft = a.is_draft !== false;
+    const pubDate = String(a.publish_date_iso || "").trim();
+    const dryRun = Boolean(a.dry_run);
+    const initialDraft = pubDate ? true : isDraft;
+    const endpoint = `/blogs/${encodeURIComponent(bid)}/posts?isDraft=${initialDraft ? "true" : "false"}`;
+    const body = { kind: "blogger#post", title: String(a.title), content: String(a.html_content) };
+    if (Array.isArray(a.labels)) body.labels = a.labels;
+    if (typeof a.custom_meta_data === "string") body.customMetaData = a.custom_meta_data;
+    if (typeof a.reader_comments === "string") body.readerComments = a.reader_comments;
+
+    if (dryRun) {
+      return {
+        dry_run: true,
+        action: "create_post",
+        method: "POST",
+        endpoint,
+        will_schedule_for: pubDate || null,
+        effective_status: pubDate ? "SCHEDULED" : (isDraft ? "DRAFT" : "LIVE"),
+        payload_summary: { title: body.title, content_length: body.content.length, labels: body.labels || [], is_draft: isDraft },
+      };
+    }
+
+    let post = await bloggerApi("POST", endpoint, body, "Create post");
+    if (pubDate) {
+      post = await bloggerApi(
+        "POST",
+        `/blogs/${encodeURIComponent(bid)}/posts/${encodeURIComponent(post.id)}/publish?publishDate=${encodeURIComponent(pubDate)}`,
+        undefined,
+        "Schedule post"
+      );
+    }
+    return compactPost(post, false, true, bid);
+  }
+
+  if (tool === "update_post") {
+    const bid = await resolveBlogId(a);
+    const pid = String(a.post_id || "").trim();
+    if (!pid) throw new Error("post_id is required.");
+    const patch = {};
+    if (a.title !== undefined) patch.title = String(a.title);
+    if (a.html_content !== undefined) patch.content = String(a.html_content);
+    if (Array.isArray(a.labels)) patch.labels = a.labels;
+    if (typeof a.published === "string" && a.published.trim()) patch.published = a.published.trim();
+    if (typeof a.custom_meta_data === "string") patch.customMetaData = a.custom_meta_data;
+    if (typeof a.reader_comments === "string") patch.readerComments = a.reader_comments;
+    if (!Object.keys(patch).length) throw new Error("Provide at least one field to update.");
+
+    const endpoint = `/blogs/${encodeURIComponent(bid)}/posts/${encodeURIComponent(pid)}`;
+    if (a.dry_run) {
+      const summary = Object.assign({}, patch);
+      if (summary.content) summary.content = `<${summary.content.length} chars>`;
+      return { dry_run: true, action: "update_post", method: "PATCH", endpoint, post_id: pid, patched_fields_only: summary, omitted_fields_preserved: true };
+    }
+    const updated = await bloggerApi("PATCH", endpoint, patch, `Update post ${pid}`);
+    return compactPost(updated, false, true, bid);
+  }
+
+  if (tool === "publish_post") {
+    const bid = await resolveBlogId(a);
+    const pid = String(a.post_id || "").trim();
+    if (!pid) throw new Error("post_id is required.");
+    const pubDate = String(a.publish_date_iso || "").trim();
+    let endpoint = `/blogs/${encodeURIComponent(bid)}/posts/${encodeURIComponent(pid)}/publish`;
+    if (pubDate) endpoint += `?publishDate=${encodeURIComponent(pubDate)}`;
+    if (a.dry_run) return { dry_run: true, action: "publish_post", method: "POST", endpoint, post_id: pid, publish_date_iso: pubDate || "IMMEDIATE" };
+    const pub = await bloggerApi("POST", endpoint, undefined, `Publish post ${pid}`);
+    return compactPost(pub, false, true, bid);
+  }
+
+  if (tool === "revert_post_to_draft") {
+    const bid = await resolveBlogId(a);
+    const pid = String(a.post_id || "").trim();
+    if (!pid) throw new Error("post_id is required.");
+    const endpoint = `/blogs/${encodeURIComponent(bid)}/posts/${encodeURIComponent(pid)}/revert`;
+    if (a.dry_run) return { dry_run: true, action: "revert_post_to_draft", method: "POST", endpoint, post_id: pid };
+    const rev = await bloggerApi("POST", endpoint, undefined, `Revert post ${pid}`);
+    return compactPost(rev, false, true, bid);
+  }
+
+  if (tool === "delete_post") {
+    const bid = await resolveBlogId(a);
+    const pid = String(a.post_id || "").trim();
+    if (!pid) throw new Error("post_id is required.");
+    const useTrash = Boolean(a.use_trash);
+    let endpoint = `/blogs/${encodeURIComponent(bid)}/posts/${encodeURIComponent(pid)}`;
+    if (useTrash) endpoint += "?useTrash=true";
+    if (a.dry_run) return { dry_run: true, action: "delete_post", method: "DELETE", endpoint, post_id: pid, use_trash: useTrash, confirm_provided: Boolean(a.confirm) };
+    if (!a.confirm) throw new Error("Safety guardrail blocked delete_post: Re-run with confirm: true (or dry_run: true to preview).");
+    await bloggerApi("DELETE", endpoint, undefined, `Delete post ${pid}`);
+    return { deleted: true, post_id: pid, moved_to_trash: useTrash };
+  }
+
+  // --- Page Management ---
+  if (tool === "list_pages") {
+    const bid = await resolveBlogId(a);
+    const stOpt = String(a.status || "all").toLowerCase();
+    const statuses = stOpt === "all" ? ["LIVE", "DRAFT"] : [stOpt.toUpperCase()];
+    const maxR = Math.max(1, Math.min(Number(a.max_results || 20), 50));
+    const incBody = Boolean(a.include_body);
+    const q = [`maxResults=${maxR}`, `fetchBodies=${incBody ? "true" : "false"}`, "view=ADMIN"];
+    for (const st of statuses) q.push(`status=${st}`);
+    if (typeof a.page_token === "string" && a.page_token.trim()) q.push(`pageToken=${encodeURIComponent(a.page_token.trim())}`);
+    const data = await bloggerApi("GET", `/blogs/${encodeURIComponent(bid)}/pages?${q.join("&")}`, undefined, "List pages");
+    const pages = (data.items || []).map((pg) => compactPage(pg, incBody, bid));
+    const out = { count: pages.length, pages };
+    if (data.nextPageToken) out.next_page_token = data.nextPageToken;
+    return out;
+  }
+
+  if (tool === "get_page") {
+    const bid = await resolveBlogId(a);
+    const pgId = String(a.page_id || "").trim();
+    if (!pgId) throw new Error("page_id is required.");
+    const data = await bloggerApi("GET", `/blogs/${encodeURIComponent(bid)}/pages/${encodeURIComponent(pgId)}?view=ADMIN`, undefined, "Get page");
+    return compactPage(data, a.include_body !== false, bid);
+  }
+
+  if (tool === "create_page") {
+    const bid = await resolveBlogId(a);
+    if (!a.title || !a.html_content) throw new Error("title and html_content are required.");
+    const isDraft = a.is_draft !== false;
+    const endpoint = `/blogs/${encodeURIComponent(bid)}/pages?isDraft=${isDraft ? "true" : "false"}`;
+    const body = { kind: "blogger#page", title: String(a.title), content: String(a.html_content) };
+    if (a.dry_run) return { dry_run: true, action: "create_page", method: "POST", endpoint, effective_status: isDraft ? "DRAFT" : "LIVE", payload_summary: { title: body.title, content_length: body.content.length } };
+    const created = await bloggerApi("POST", endpoint, body, "Create page");
+    return compactPage(created, false, bid);
+  }
+
+  if (tool === "update_page") {
+    const bid = await resolveBlogId(a);
+    const pgId = String(a.page_id || "").trim();
+    if (!pgId) throw new Error("page_id is required.");
+    const patch = {};
+    if (a.title !== undefined) patch.title = String(a.title);
+    if (a.html_content !== undefined) patch.content = String(a.html_content);
+    const qs = a.publish === true ? "?publish=true" : (a.revert === true ? "?revert=true" : "");
+    if (!Object.keys(patch).length && !qs) throw new Error("Provide title, html_content, publish, or revert.");
+    const endpoint = `/blogs/${encodeURIComponent(bid)}/pages/${encodeURIComponent(pgId)}${qs}`;
+    if (a.dry_run) {
+      const summary = Object.assign({}, patch);
+      if (summary.content) summary.content = `<${summary.content.length} chars>`;
+      return { dry_run: true, action: "update_page", method: "PATCH", endpoint, page_id: pgId, patched_fields_only: summary };
+    }
+    const updated = await bloggerApi("PATCH", endpoint, patch, `Update page ${pgId}`);
+    return compactPage(updated, false, bid);
+  }
+
+  if (tool === "delete_page") {
+    const bid = await resolveBlogId(a);
+    const pgId = String(a.page_id || "").trim();
+    if (!pgId) throw new Error("page_id is required.");
+    const useTrash = Boolean(a.use_trash);
+    let endpoint = `/blogs/${encodeURIComponent(bid)}/pages/${encodeURIComponent(pgId)}`;
+    if (useTrash) endpoint += "?useTrash=true";
+    if (a.dry_run) return { dry_run: true, action: "delete_page", method: "DELETE", endpoint, page_id: pgId, use_trash: useTrash, confirm_provided: Boolean(a.confirm) };
+    if (!a.confirm) throw new Error("Safety guardrail blocked delete_page: Re-run with confirm: true (or dry_run: true to preview).");
+    await bloggerApi("DELETE", endpoint, undefined, `Delete page ${pgId}`);
+    return { deleted: true, page_id: pgId, moved_to_trash: useTrash };
+  }
+
+  // --- Content Utilities ---
+  if (tool === "list_labels") {
+    const bid = await resolveBlogId(a);
+    const stOpt = String(a.status || "all").toLowerCase();
+    const sq = stOpt === "all" ? "status=LIVE&status=DRAFT&status=SCHEDULED" : `status=${stOpt.toUpperCase()}`;
+    const items = await fetchAllBloggerPosts(bid, sq, false, 10);
+    const counts = new Map();
+    for (const p of items) {
+      for (const lb of (p.labels || [])) {
+        const s = String(lb).trim();
+        if (s) counts.set(s, (counts.get(s) || 0) + 1);
+      }
+    }
+    const ranked = Array.from(counts.entries())
+      .sort((x, y) => (y[1] - x[1]) || x[0].localeCompare(y[0]))
+      .map(([label, post_count]) => ({ label, post_count }));
+    return { posts_scanned: items.length, unique_labels_count: ranked.length, labels: ranked };
+  }
+
+  if (tool === "list_comments") {
+    const bid = await resolveBlogId(a);
+    const pid = String(a.post_id || "").trim();
+    const stOpt = String(a.status || "live").toUpperCase();
+    const maxR = Math.max(1, Math.min(Number(a.max_results || 20), 50));
+    const q = [`maxResults=${maxR}`, "fetchBodies=true", `status=${stOpt}`];
+    if (pid) q.push("view=ADMIN");
+    if (typeof a.page_token === "string" && a.page_token.trim()) q.push(`pageToken=${encodeURIComponent(a.page_token.trim())}`);
+    const base = pid ? `/blogs/${encodeURIComponent(bid)}/posts/${encodeURIComponent(pid)}/comments` : `/blogs/${encodeURIComponent(bid)}/comments`;
+    const data = await bloggerApi("GET", `${base}?${q.join("&")}`, undefined, "List comments");
+    const comments = (data.items || []).map((c) => ({
+      comment_id: String(c.id || ""),
+      post_id: String((c.post && c.post.id) || pid),
+      status: c.status || "LIVE",
+      author: (c.author && c.author.displayName) || "Anonymous",
+      published: c.published || "",
+      updated: c.updated || "",
+      text: extractPostMediaAndSummary(c.content || "", 500).excerpt,
+    }));
+    const out = { count: comments.length, comments };
+    if (data.nextPageToken) out.next_page_token = data.nextPageToken;
+    return out;
+  }
+
+  // --- Backward-Compatible Legacy Tools ---
+  if (tool === "create_blogger_post") {
+    const bid = await resolveBlogId(a);
+    if (!a.title || !a.html_content) throw new Error("title and html_content are required.");
+    if (a.dry_run) return await handleTool("create_post", Object.assign({}, a, { is_draft: true, dry_run: true }));
+    const body = { kind: "blogger#post", title: a.title, content: a.html_content };
+    if (Array.isArray(a.labels) && a.labels.length) body.labels = a.labels;
+    const post = await bloggerApi("POST", `/blogs/${encodeURIComponent(bid)}/posts?isDraft=true`, body, "Create draft");
+    const postId = post.id;
+    const editUrl = `https://www.blogger.com/blog/post/edit/${bid}/${postId}`;
+    if (typeof a.publish_date_iso === "string" && a.publish_date_iso.trim()) {
+      const pubDate = a.publish_date_iso.trim();
+      const scheduled = await bloggerApi(
+        "POST",
+        `/blogs/${encodeURIComponent(bid)}/posts/${encodeURIComponent(postId)}/publish?publishDate=${encodeURIComponent(pubDate)}`,
+        undefined,
+        "Schedule draft"
+      );
+      return `Post scheduled successfully!\nPost ID: ${postId}\nEdit URL: ${editUrl}\nScheduled Time: ${pubDate}\nURL: ${scheduled.url || "N/A"}`;
+    }
+    return `Draft saved successfully!\nPost ID: ${postId}\nEdit URL: ${editUrl}`;
+  }
+
+  if (tool === "schedule_blogger_post") {
+    const bid = await resolveBlogId(a);
+    const postId = String(a.post_id || "").trim();
+    const pubDate = String(a.publish_date_iso || "").trim();
+    if (!postId || !pubDate) throw new Error("Both post_id and publish_date_iso are required.");
+    const scheduled = await bloggerApi(
+      "POST",
+      `/blogs/${encodeURIComponent(bid)}/posts/${encodeURIComponent(postId)}/publish?publishDate=${encodeURIComponent(pubDate)}`,
+      undefined,
+      "Schedule post"
+    );
+    return `Draft scheduled successfully!\nPost ID: ${postId}\nScheduled Time: ${pubDate}\nURL: ${scheduled.url || "N/A"}`;
+  }
+
+  if (tool === "list_recent_posts") {
+    const bid = await resolveBlogId(a);
+    const maxResults = Math.max(1, Math.min(Number(a.max_results || 5), 50));
+    const data = await bloggerApi(
+      "GET",
+      `/blogs/${encodeURIComponent(bid)}/posts?maxResults=${maxResults}&fetchBodies=false&status=LIVE&status=DRAFT&status=SCHEDULED&view=ADMIN`,
+      undefined,
+      "List recent posts"
+    );
+    const items = data.items || [];
+    if (!items.length) return "No posts found.";
+    return items.map((p) => `- [${p.status}] ${p.title} (ID: ${p.id}, Date: ${p.published || "Draft"}, URL: ${p.url || "N/A"})`).join("\n");
+  }
+
+  // --- CDN, Memory & Social Audit ---
+  if (tool === "upload_image") {
+    if (typeof a.image_path !== "string" || !a.image_path.trim()) throw new Error("image_path is required.");
     const rawPath = a.image_path.trim();
     const b64 = await chrome.antigem.readFile({ path: rawPath, encoding: "base64" });
     const rawBytes = base64ToBytes(b64);
-    const baseName = (typeof a.filename === "string" && a.filename.trim())
-      ? a.filename.trim()
-      : (rawPath.split("/").pop() || "image.jpg");
+    const baseName = (typeof a.filename === "string" && a.filename.trim()) ? a.filename.trim() : (rawPath.split("/").pop() || "image.jpg");
     const safeName = baseName.replace(/[^a-zA-Z0-9._-]/g, "-");
-
-    const cleanBytes = safeName.toLowerCase().endsWith(".svg")
-      ? utf8ToBytes(cleanSvgCode(bytesToUtf8(rawBytes)))
-      : stripImageMetadata(rawBytes);
-
-    const cdnUrl = await uploadBytesToGitHub(cleanBytes, safeName, `Upload cleaned image: ${safeName}`);
-    return cdnUrl;
+    const cleanBytes = safeName.toLowerCase().endsWith(".svg") ? utf8ToBytes(cleanSvgCode(bytesToUtf8(rawBytes))) : stripImageMetadata(rawBytes);
+    return await uploadBytesToGitHub(cleanBytes, safeName, `Upload cleaned image: ${safeName}`);
   }
 
   if (tool === "upload_svg_diagram") {
-    if (typeof a.svg_code !== "string" || !a.svg_code.toLowerCase().includes("<svg")) {
-      throw new Error("Valid <svg>...</svg> markup is required in svg_code.");
-    }
+    if (typeof a.svg_code !== "string" || !a.svg_code.toLowerCase().includes("<svg")) throw new Error("Valid <svg>...</svg> markup is required.");
     const rawName = (typeof a.filename === "string" && a.filename.trim()) ? a.filename.trim() : "diagram.svg";
     let safeName = rawName.split("/").pop().replace(/[^a-zA-Z0-9._-]/g, "-");
     if (!safeName.toLowerCase().endsWith(".svg")) safeName += ".svg";
-    const cleaned = cleanSvgCode(a.svg_code);
-    return await uploadBytesToGitHub(utf8ToBytes(cleaned), safeName, `Upload SVG diagram: ${safeName}`);
+    return await uploadBytesToGitHub(utf8ToBytes(cleanSvgCode(a.svg_code)), safeName, `Upload SVG diagram: ${safeName}`);
   }
 
   if (tool === "read_blog_memory") {
     const res = await chrome.storage.local.get([STORAGE_KEYS.MEMORY]);
     const mem = String(res[STORAGE_KEYS.MEMORY] || "");
-    if (!mem.trim()) {
-      return "Blog memory is empty. Use update_blog_memory, append_blog_memory, or blogger_configure({import_from_dir: ...}) to populate it.";
-    }
-    return mem;
+    return mem.trim() ? mem : "Blog memory is empty. Use update_blog_memory or append_blog_memory to populate it.";
   }
 
   if (tool === "append_blog_memory") {
     const entry = String(a.entry || "").trim();
     if (!entry) throw new Error("entry cannot be empty.");
     const res = await chrome.storage.local.get([STORAGE_KEYS.MEMORY]);
-    const prev = String(res[STORAGE_KEYS.MEMORY] || "");
-    const next = `${prev}\n\n### Memory Update (${nowStamp(false).slice(0, 16)})\n${entry}\n`;
+    const next = `${String(res[STORAGE_KEYS.MEMORY] || "")}\n\n### Memory Update (${nowStamp(false).slice(0, 16)})\n${entry}\n`;
     await chrome.storage.local.set({ [STORAGE_KEYS.MEMORY]: next });
     return `Appended memory entry cleanly (total length: ${next.length} chars).`;
   }
@@ -502,103 +890,18 @@ async function handleTool(tool, args) {
     const content = String(a.content || "").trim();
     if (!content) throw new Error("content cannot be empty.");
     const res = await chrome.storage.local.get([STORAGE_KEYS.MEMORY]);
-    const prev = String(res[STORAGE_KEYS.MEMORY] || "");
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.MEMORY_BAK]: prev,
-      [STORAGE_KEYS.MEMORY]: content + "\n",
-    });
+    await chrome.storage.local.set({ [STORAGE_KEYS.MEMORY_BAK]: String(res[STORAGE_KEYS.MEMORY] || ""), [STORAGE_KEYS.MEMORY]: content + "\n" });
     return `Updated blog memory (${content.length} chars; previous version backed up).`;
   }
 
-  if (tool === "create_blogger_post") {
-    const cfg = await getConfig();
-    if (!cfg.blog_id) throw new Error("blog_id is not configured. Call blogger_configure first.");
-    if (typeof a.title !== "string" || typeof a.html_content !== "string") {
-      throw new Error("title and html_content strings are required.");
-    }
-    const token = await getAccessToken();
-    const body = { kind: "blogger#post", title: a.title, content: a.html_content };
-    if (Array.isArray(a.labels) && a.labels.length) body.labels = a.labels;
-
-    const createResp = await fetch(
-      `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(cfg.blog_id)}/posts?isDraft=true`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }
-    );
-    const createTxt = await createResp.text();
-    if (!createResp.ok) throw new Error(`Blogger draft creation error (${createResp.status}): ${createTxt}`);
-
-    const post = JSON.parse(createTxt);
-    const postId = post.id;
-    const editUrl = `https://www.blogger.com/blog/post/edit/${cfg.blog_id}/${postId}`;
-
-    if (typeof a.publish_date_iso === "string" && a.publish_date_iso.trim()) {
-      const pubDate = a.publish_date_iso.trim();
-      const pubResp = await fetch(
-        `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(cfg.blog_id)}/posts/${encodeURIComponent(postId)}/publish?publishDate=${encodeURIComponent(pubDate)}`,
-        { method: "POST", headers: { Authorization: `Bearer ${token}` } }
-      );
-      const pubTxt = await pubResp.text();
-      if (!pubResp.ok) {
-        throw new Error(`Draft created (ID: ${postId}, Edit URL: ${editUrl}), but scheduling failed (${pubResp.status}): ${pubTxt}`);
-      }
-      const scheduled = JSON.parse(pubTxt);
-      return `Post scheduled successfully!\nPost ID: ${postId}\nEdit URL: ${editUrl}\nScheduled Time: ${pubDate}\nURL: ${scheduled.url || "N/A"}`;
-    }
-
-    return `Draft saved successfully!\nPost ID: ${postId}\nEdit URL: ${editUrl}`;
-  }
-
-  if (tool === "schedule_blogger_post") {
-    const cfg = await getConfig();
-    if (!cfg.blog_id) throw new Error("blog_id is not configured. Call blogger_configure first.");
-    const postId = String(a.post_id || "").trim();
-    const pubDate = String(a.publish_date_iso || "").trim();
-    if (!postId || !pubDate) throw new Error("Both post_id and publish_date_iso are required.");
-
-    const token = await getAccessToken();
-    const resp = await fetch(
-      `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(cfg.blog_id)}/posts/${encodeURIComponent(postId)}/publish?publishDate=${encodeURIComponent(pubDate)}`,
-      { method: "POST", headers: { Authorization: `Bearer ${token}` } }
-    );
-    const txt = await resp.text();
-    if (!resp.ok) throw new Error(`Schedule error (${resp.status}): ${txt}`);
-    const scheduled = JSON.parse(txt);
-    return `Draft scheduled successfully!\nPost ID: ${postId}\nScheduled Time: ${pubDate}\nURL: ${scheduled.url || "N/A"}`;
-  }
-
-  if (tool === "list_recent_posts") {
-    const cfg = await getConfig();
-    if (!cfg.blog_id) throw new Error("blog_id is not configured. Call blogger_configure first.");
-    const maxResults = Math.max(1, Math.min(Number(a.max_results || 5), 50));
-    const token = await getAccessToken();
-    const url = `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(cfg.blog_id)}/posts?maxResults=${maxResults}&status=LIVE&status=DRAFT&status=SCHEDULED`;
-    const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-    const txt = await resp.text();
-    if (!resp.ok) throw new Error(`Blogger list error (${resp.status}): ${txt}`);
-    const items = JSON.parse(txt).items || [];
-    if (!items.length) return "No posts found.";
-    return items
-      .map((p) => `- [${p.status}] ${p.title} (ID: ${p.id}, Date: ${p.published || "Draft"}, URL: ${p.url || "N/A"})`)
-      .join("\n");
-  }
-
   if (tool === "get_unshared_fb_posts") {
+    const bid = await resolveBlogId(a);
     const limit = Math.max(1, Math.min(Number(a.limit || 50), 100));
-    const statusFilter = String(a.status_filter || "ALL").toUpperCase();
-    const statusQuery = statusFilter === "LIVE"
-      ? "status=LIVE"
-      : statusFilter === "SCHEDULED"
-      ? "status=SCHEDULED"
-      : "status=LIVE&status=SCHEDULED";
-
+    const sf = String(a.status_filter || "ALL").toUpperCase();
+    const sq = sf === "LIVE" ? "status=LIVE" : (sf === "SCHEDULED" ? "status=SCHEDULED" : "status=LIVE&status=SCHEDULED");
     const store = await chrome.storage.local.get([STORAGE_KEYS.FB_SHARED]);
     const shared = store[STORAGE_KEYS.FB_SHARED] || {};
-    const allItems = await fetchAllBloggerPosts(statusQuery, true, 10);
-
+    const allItems = await fetchAllBloggerPosts(bid, sq, true, 10);
     const collected = [];
     for (const p of allItems) {
       const pid = String(p.id || "");
@@ -628,81 +931,41 @@ async function handleTool(tool, args) {
   }
 
   if (tool === "audit_fb_blogger_urls") {
-    if (!Array.isArray(a.urls) || !a.urls.length) {
-      throw new Error("Provide a non-empty array of URLs in 'urls'.");
-    }
+    if (!Array.isArray(a.urls) || !a.urls.length) throw new Error("Provide a non-empty array of URLs in 'urls'.");
+    const bid = await resolveBlogId(a);
     const cfg = await getConfig();
-    const activeItems = await fetchAllBloggerPosts("status=LIVE&status=SCHEDULED", false, 15);
+    const activeItems = await fetchAllBloggerPosts(bid, "status=LIVE&status=SCHEDULED", false, 15);
     const activeByPath = new Map();
     for (const p of activeItems) {
-      if (p.url) {
-        const { path } = normalizeBlogUrl(p.url);
-        activeByPath.set(path, {
-          post_id: String(p.id || ""),
-          title: p.title || "",
-          status: p.status || "",
-          published: p.published || "",
-          url: p.url,
-        });
-      }
+      if (p.url) activeByPath.set(normalizeBlogUrl(p.url).path, { post_id: String(p.id || ""), title: p.title || "", status: p.status || "", url: p.url });
     }
-
     const results = [];
     for (const rawU of a.urls) {
       if (typeof rawU !== "string" || !rawU.trim()) continue;
       const { cleanUrl, host, path } = normalizeBlogUrl(rawU);
       const isOwn = cfg.blog_domains.some((d) => host === d || host.endsWith("." + d));
-      if (!isOwn) {
-        results.push({ input_url: rawU, action: "KEEP_NON_BLOGGER", reason: "External or non-blog URL (do not delete)." });
-        continue;
-      }
-      if (path === "/" || path.startsWith("/p/") || path.startsWith("/search")) {
-        results.push({ input_url: rawU, action: "KEEP_STATIC_OR_HOME", reason: "Blog homepage or static page (do not delete)." });
-        continue;
-      }
+      if (!isOwn) { results.push({ input_url: rawU, action: "KEEP_NON_BLOGGER", reason: "External or non-blog URL (do not delete)." }); continue; }
+      if (path === "/" || path.startsWith("/p/") || path.startsWith("/search")) { results.push({ input_url: rawU, action: "KEEP_STATIC_OR_HOME", reason: "Blog homepage or static page (do not delete)." }); continue; }
       if (activeByPath.has(path)) {
         const match = activeByPath.get(path);
-        results.push({
-          input_url: rawU,
-          action: "KEEP_ACTIVE_BLOGGER",
-          post_id: match.post_id,
-          title: match.title,
-          status: match.status,
-          reason: "Post is active on Blogger (safe to record via mark_fb_shared).",
-        });
+        results.push({ input_url: rawU, action: "KEEP_ACTIVE_BLOGGER", post_id: match.post_id, title: match.title, status: match.status, reason: "Post is active on Blogger." });
         continue;
       }
-
       try {
-        const resp = await fetch(cleanUrl, { headers: { "User-Agent": `msa-blogger-mcp-antigem/${VERSION}` } });
+        const resp = await fetchWithRetry(cleanUrl, { headers: { "User-Agent": `msa-blogger-mcp-antigem/${VERSION}` } }, 1);
         const body = await resp.text();
         const isDead = resp.status === 404 || resp.status === 410 || body.includes("Sorry, the page you were looking for in this blog does not exist");
-        if (isDead) {
-          results.push({
-            input_url: rawU,
-            clean_url: cleanUrl,
-            http_status: resp.status,
-            action: "DELETE_DEAD_BLOGGER_POST",
-            reason: "Post no longer exists on Blogger (HTTP 404/410).",
-          });
-        } else {
-          results.push({
-            input_url: rawU,
-            clean_url: cleanUrl,
-            http_status: resp.status,
-            action: "REVIEW_MANUALLY",
-            reason: "Not in active Blogger posts, but URL did not return 404; review before deleting.",
-          });
-        }
-      } catch (err) {
         results.push({
           input_url: rawU,
-          action: "REVIEW_MANUALLY",
-          reason: `Verification failed (${err.message}); do not delete automatically.`,
+          clean_url: cleanUrl,
+          http_status: resp.status,
+          action: isDead ? "DELETE_DEAD_BLOGGER_POST" : "REVIEW_MANUALLY",
+          reason: isDead ? "Post no longer exists on Blogger (HTTP 404/410)." : "URL did not return 404; review before deleting.",
         });
+      } catch (err) {
+        results.push({ input_url: rawU, action: "REVIEW_MANUALLY", reason: `Verification failed (${err.message}); do not delete.` });
       }
     }
-
     return {
       delete_dead_blogger_count: results.filter((r) => r.action === "DELETE_DEAD_BLOGGER_POST").length,
       keep_active_blogger_count: results.filter((r) => r.action === "KEEP_ACTIVE_BLOGGER").length,
@@ -714,32 +977,19 @@ async function handleTool(tool, args) {
   if (tool === "download_image_for_fb") {
     const imageUrl = String(a.image_url || "").trim();
     if (!/^https?:\/\//i.test(imageUrl)) throw new Error("A valid http/https image_url is required.");
-    const resp = await fetch(imageUrl, { headers: { "User-Agent": `msa-blogger-mcp-antigem/${VERSION}` } });
+    const resp = await fetchWithRetry(imageUrl, { headers: { "User-Agent": `msa-blogger-mcp-antigem/${VERSION}` } });
     if (!resp.ok) throw new Error(`Image download failed (${resp.status})`);
     const ctype = (resp.headers.get("content-type") || "").toLowerCase();
     const rawBytes = new Uint8Array(await resp.arrayBuffer());
-    const textProbe = bytesToUtf8(rawBytes.subarray(0, 64)).trimStart();
-    if (ctype.includes("svg") || imageUrl.split("?")[0].toLowerCase().endsWith(".svg") || textProbe.startsWith("<svg")) {
+    if (ctype.includes("svg") || imageUrl.split("?")[0].toLowerCase().endsWith(".svg") || bytesToUtf8(rawBytes.subarray(0, 64)).trimStart().startsWith("<svg")) {
       throw new Error("Image is in SVG format. Social platforms require raster JPG/PNG/WebP images.");
     }
-
-    let name = (typeof a.filename === "string" && a.filename.trim())
-      ? a.filename.trim()
-      : (new URL(imageUrl).pathname.split("/").pop() || "fb_cover.jpg");
+    let name = (typeof a.filename === "string" && a.filename.trim()) ? a.filename.trim() : (new URL(imageUrl).pathname.split("/").pop() || "fb_cover.jpg");
     name = name.replace(/[^a-zA-Z0-9._-]/g, "-");
-    if (!/\.(jpg|jpeg|png|webp)$/i.test(name)) {
-      name += ctype.includes("png") ? ".png" : (ctype.includes("webp") ? ".webp" : ".jpg");
-    }
-    const cleanBytes = stripImageMetadata(rawBytes);
-    const destDir = (typeof a.dest_dir === "string" && a.dest_dir.trim())
-      ? a.dest_dir.trim().replace(/\/+$/, "")
-      : "~/.msa-blogger-mcp/fb_tmp";
+    if (!/\.(jpg|jpeg|png|webp)$/i.test(name)) name += ctype.includes("png") ? ".png" : (ctype.includes("webp") ? ".webp" : ".jpg");
+    const destDir = (typeof a.dest_dir === "string" && a.dest_dir.trim()) ? a.dest_dir.trim().replace(/\/+$/, "") : "~/.config/msa-blogger-mcp/fb_tmp";
     const destPath = `${destDir}/${nowStamp(true)}_${name}`;
-    const saved = await chrome.antigem.writeFile({
-      path: destPath,
-      data: bytesToBase64(cleanBytes),
-      encoding: "base64",
-    });
+    const saved = await chrome.antigem.writeFile({ path: destPath, data: bytesToBase64(stripImageMetadata(rawBytes)), encoding: "base64" });
     return saved.path || destPath;
   }
 

@@ -1,4 +1,4 @@
-"""msa-blogger-mcp: Universal zero-dependency MCP server for Google Blogger automation."""
+"""msa-blogger-mcp: Production-grade zero-dependency MCP server for Google Blogger API v3."""
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 __all__ = ["__version__"]

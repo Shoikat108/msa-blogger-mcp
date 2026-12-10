@@ -1,0 +1,46 @@
+# Smithery MCP Catalog configuration: https://smithery.ai/docs/config
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      bloggerBlogId:
+        type: string
+        description: "Numeric Google Blogger Blog ID (or discover via list_blogs)"
+      bloggerClientId:
+        type: string
+        description: "Google Cloud OAuth 2.0 Client ID"
+      bloggerClientSecret:
+        type: string
+        description: "Google Cloud OAuth 2.0 Client Secret"
+      bloggerRefreshToken:
+        type: string
+        description: "Google OAuth 2.0 Refresh Token for Blogger API v3"
+      githubToken:
+        type: string
+        description: "Optional GitHub PAT for metadata-free jsDelivr image/SVG CDN uploads"
+      githubRepo:
+        type: string
+        description: "Optional public GitHub image repo (owner/repo)"
+      bloggerBlogDomains:
+        type: string
+        default: "blogspot.com"
+        description: "Comma-separated blog domains for URL auditing"
+    required:
+      - bloggerClientId
+      - bloggerClientSecret
+      - bloggerRefreshToken
+  commandFunction: |-
+    (config) => ({
+      command: "python3",
+      args: ["run.py"],
+      env: {
+        BLOGGER_BLOG_ID: config.bloggerBlogId || "",
+        BLOGGER_CLIENT_ID: config.bloggerClientId,
+        BLOGGER_CLIENT_SECRET: config.bloggerClientSecret,
+        BLOGGER_REFRESH_TOKEN: config.bloggerRefreshToken,
+        GITHUB_TOKEN: config.githubToken || "",
+        GITHUB_REPO: config.githubRepo || "",
+        BLOGGER_BLOG_DOMAINS: config.bloggerBlogDomains || "blogspot.com"
+      }
+    })

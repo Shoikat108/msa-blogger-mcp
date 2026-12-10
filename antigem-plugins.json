@@ -5,8 +5,8 @@
       "path": "antigem-plugin",
       "id": "msa-blogger-mcp",
       "name": "MSA Blogger MCP",
-      "version": "1.2.0",
-      "description": "Google Blogger publishing, scheduling, metadata-free GitHub/jsDelivr image & SVG hosting, persistent blog memory, and social URL auditing.",
+      "version": "1.3.0",
+      "description": "Production-grade Google Blogger API v3 publishing, pages, labels, comments, safe guardrails, metadata-free GitHub/jsDelivr CDN hosting, persistent memory, and URL auditing.",
       "icon": "icon.svg"
     }
   ]

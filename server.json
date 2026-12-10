@@ -1,0 +1,59 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "io.github.Shoikat108/msa-blogger-mcp",
+  "description": "Zero-dependency MCP server for Google Blogger API v3 (blogs, posts, pages, labels, comments, AI-safe guardrails, CDN media & URL auditing).",
+  "status": "active",
+  "repository": {
+    "url": "https://github.com/Shoikat108/msa-blogger-mcp",
+    "source": "github"
+  },
+  "version": "1.3.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "msa-blogger-mcp",
+      "version": "1.3.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "BLOGGER_BLOG_ID",
+          "description": "Google Blogger numeric Blog ID (optional if discovered via list_blogs).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "BLOGGER_CLIENT_ID",
+          "description": "Google OAuth 2.0 Client ID (optional if ~/.config/msa-blogger-mcp/token.json exists).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "BLOGGER_CLIENT_SECRET",
+          "description": "Google OAuth 2.0 Client Secret.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "BLOGGER_REFRESH_TOKEN",
+          "description": "Google OAuth 2.0 Refresh Token for Blogger API v3.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "GITHUB_TOKEN",
+          "description": "Optional GitHub PAT for upload_image and upload_svg_diagram jsDelivr CDN hosting.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "GITHUB_REPO",
+          "description": "Optional public GitHub repo (owner/repo) for jsDelivr image CDN.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

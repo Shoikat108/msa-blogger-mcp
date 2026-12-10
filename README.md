@@ -1,106 +1,92 @@
 # msa-blogger-mcp
 
+[![CI](https://github.com/Shoikat108/msa-blogger-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Shoikat108/msa-blogger-mcp/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/Shoikat108/msa-blogger-mcp?color=00A86B)](https://github.com/Shoikat108/msa-blogger-mcp/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![MCP Compatible](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP%20%7C%20SSE-00A86B.svg)](https://modelcontextprotocol.io)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-success.svg)](#)
+[![MCP Compatible](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP%20%7C%20SSE%20%7C%20AntiGem-f97316.svg)](https://modelcontextprotocol.io)
 
-A **universal, zero-dependency Model Context Protocol (MCP) server** for automating **Google Blogger** publishing, scheduling, metadata-free GitHub/jsDelivr image & SVG hosting, persistent blog memory, and social cross-post deduplication/URL auditing.
+A **production-grade, zero-dependency Model Context Protocol (MCP) server** for **Google Blogger API v3** — complete with **29 AI-safe tools** covering blog discovery, posts, static pages, label taxonomy, comment moderation, metadata-free GitHub/jsDelivr image & SVG CDN hosting, persistent blog memory, and social URL 404 auditing.
 
-Works out of the box across **Android (AntiGem, Termux, mobile MCP apps)**, **Desktop (Claude Desktop, Cursor, VS Code, Windsurf, Cline, Zed, Cherry Studio)**, and **Docker / Cloud servers** via **`npx`**, **`uvx`**, **`python3`**, **Streamable HTTP (`/mcp`)**, or **Legacy SSE (`/sse`)**.
-
----
-
-## Universal Compatibility Matrix
-
-| Environment / App | Recommended Connection | Transport |
-|---|---|---|
-| **AntiGem Plugin (Android — Native)** | **Settings → Custom AntiGem Plugins → Repositories → `Shoikat108/msa-blogger-mcp`** (or Install ZIP) | Native AntiGem Plugin (Zero Python/Node!) |
-| **AntiGem MCP (`stdio`)** | `npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp` or `python3 -m msa_blogger_mcp` | `stdio` or `http` |
-| **Termux / Android MCP Apps** | `npx`, `pip install git+...`, `python3 run.py`, or local server `http://127.0.0.1:8765/mcp` | `stdio`, `http`, `sse` |
-| **Claude Desktop (Win/macOS/Linux)** | `npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp` or `uvx` | `stdio` |
-| **Cursor / Windsurf / Cline / Zed** | `npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp` or `uvx` | `stdio` |
-| **VS Code (Copilot MCP)** | `npx`, `uvx`, or `http://127.0.0.1:8765/mcp` | `stdio` or `http` |
-| **Web / Mobile URL-Only MCP Clients** | Docker / Cloud self-host -> `https://your-host/mcp` or `/sse` | Streamable HTTP & SSE |
-
-> **Zero external dependencies:** Powered 100% by Python 3.9+ standard library (`urllib`, `json`, `struct`, `http.server`). The `npx` launcher is a tiny zero-dependency Node bridge that automatically finds `python3` / `python` / `py -3` on Android, Windows, macOS, and Linux.
+Runs out of the box across **Windows, macOS, Linux, Termux, Android (AntiGem Native Plugin & `npx`), and Docker** with **zero external Python or npm runtime dependencies**.
 
 ---
 
-## MCP Tools & Resources
+## Architecture
 
-### Tools (12)
+```mermaid
+flowchart LR
+    Client["AI Client (Claude / Cursor / VS Code / AntiGem)"]
+    MCP["msa-blogger-mcp (Local Validation, dry_run & OAuth Auto-Refresh)"]
+    Storage["Local Config (~/.config/msa-blogger-mcp/ 0600)"]
+    Blogger["Google Blogger API v3 (Blogs, Posts, Pages, Comments)"]
+    CDN["GitHub + jsDelivr CDN (EXIF/C2PA-Stripped Images & SVGs)"]
 
-| Tool | Description | Parameters |
-|---|---|---|
-| `create_blogger_post` | Create a new Blogger draft (or immediately schedule it) and return Post ID & Edit URL | `title` (required), `html_content` (required), `labels` (optional `string[]`), `publish_date_iso` (optional ISO-8601 string) |
-| `schedule_blogger_post` | Schedule an existing Blogger draft for a future ISO-8601 timestamp | `post_id` (required), `publish_date_iso` (required) |
-| `list_recent_posts` | List recent `LIVE`, `DRAFT`, and `SCHEDULED` Blogger posts | `max_results` (optional integer, default `5`) |
-| `upload_image` | Strip C2PA/JUMBF/EXIF/XMP/IPTC metadata from a local PNG/JPEG/WebP/SVG image, upload to GitHub -> jsDelivr CDN, and optionally delete the local file | `image_path` (required), `delete_after_upload` (optional boolean, default `true`) |
-| `upload_svg_diagram` | Clean raw `<svg>...</svg>` markup and upload to GitHub -> jsDelivr CDN | `svg_code` (required), `filename` (required) |
-| `read_blog_memory` | Read persistent `BLOGGER_MEMORY.md` | *(none)* |
-| `append_blog_memory` | Append a timestamped Markdown entry to `BLOGGER_MEMORY.md` | `entry` (required) |
-| `update_blog_memory` | Replace `BLOGGER_MEMORY.md` and save a `.bak` backup | `content` (required) |
-| `get_unshared_fb_posts` | Fetch LIVE/SCHEDULED Blogger posts not yet recorded in `fb_shared.json`, with featured image URL and excerpt | `limit` (optional `1-100`, default `50`), `status_filter` (`ALL` \| `LIVE` \| `SCHEDULED`, default `ALL`) |
-| `audit_fb_blogger_urls` | Classify URLs as `KEEP_ACTIVE_BLOGGER`, `DELETE_DEAD_BLOGGER_POST` (404/410), `KEEP_NON_BLOGGER`, `KEEP_STATIC_OR_HOME`, or `REVIEW_MANUALLY` | `urls` (required `string[]`) |
-| `download_image_for_fb` | Download a raster image (JPG/PNG/WebP), strip metadata, and save to `fb_tmp/` | `image_url` (required), `filename` (optional) |
-| `mark_fb_shared` | Record a shared Post ID in `fb_shared.json` to block duplicates and optionally delete a temp image | `post_id` (required), `title`, `blog_url`, `fb_scheduled_time`, `cleanup_image_path` (all optional) |
-
-### Resources (1)
-
-| URI | MIME Type | Description |
-|---|---|---|
-| `blogger://memory` | `text/markdown` | Exposes your local `BLOGGER_MEMORY.md` guidelines, templates, and post log directly to MCP clients |
+    Client <-->|"MCP JSON-RPC (stdio / HTTP / SSE)"| MCP
+    MCP <-->|"Read/Refresh Tokens & Memory"| Storage
+    MCP <-->|"HTTPS + 429/5xx Retry"| Blogger
+    MCP <-->|"Optional Media Upload"| CDN
+```
 
 ---
 
-## Step 1: One-Time Google Blogger OAuth Setup
+## Why `msa-blogger-mcp`?
 
-1. In [Google Cloud Console](https://console.cloud.google.com/), enable **Blogger API v3**, add yourself as an OAuth Test User, create an **OAuth Client ID (Desktop app)**, and download `credentials.json` into `~/.msa-blogger-mcp/credentials.json`.
-2. Run the one-time OAuth login using whichever tool you already have installed:
+- **Complete Blogger API v3 Coverage (29 Tools + 1 Resource):** Manage blogs, posts (`LIVE`/`DRAFT`/`SCHEDULED`), static pages, SEO label frequency, and comments without leaving your AI editor.
+- **AI-Safe Guardrails Built In:**
+  - `create_post` and `create_page` default to **`is_draft: true`** so AI never publishes unfinished drafts accidentally.
+  - **`dry_run: true`** previews outgoing payloads on `create_post`, `update_post`, `publish_post`, `revert_post_to_draft`, `delete_post`, `create_page`, `update_page`, and `delete_page` without making network write calls.
+  - **`update_post` & `update_page` use safe partial `PATCH`** so omitted fields (`title`, `html_content`, `labels`, `custom_meta_data`) are never wiped.
+  - **`delete_post` & `delete_page` require `confirm: true`** before executing deletion.
+  - **MCP Tool Annotations** (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and strict input schema validation (`additionalProperties: false`).
+- **Resilient & Token-Efficient:** Automatic exponential backoff on HTTP `429`/`5xx`, transparent `401` OAuth token refresh, actionable Google Cloud error guidance, compact excerpts by default (`include_body: false`), and strict `stderr`-only logging.
+- **Universal Runtime:** Works via **`npx`**, **`uvx`**, **`pip`**, **`python3 run.py`**, **Native AntiGem Plugin**, **Streamable HTTP (`/mcp`)**, **Legacy SSE (`/sse`)**, and **Docker**.
+
+---
+
+## 2-Minute Setup Guide (Windows, macOS, Linux & Termux)
+
+### Step 1: Enable Blogger API v3 & Create Desktop OAuth Client (90 seconds)
+1. Open [Google Cloud Console — Blogger API v3](https://console.cloud.google.com/apis/library/blogger.googleapis.com) and click **Enable**.
+2. Go to **APIs & Services → OAuth consent screen**, choose **External** (or Internal), and add your Google email under **Test users**.
+3. Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID**, select **Desktop app**, and download the JSON file (or copy the Client ID & Client Secret).
+
+### Step 2: Run One-Command Interactive Auth (`msa-blogger-mcp auth`) (30 seconds)
+
+Run any one of the commands below depending on what you have installed:
 
 ```bash
-# Option A: via npx (Android/AntiGem/Termux/Windows/macOS/Linux; --allow-git=all supports npm 12+)
-npx -y --allow-git=all --package=github:Shoikat108/msa-blogger-mcp msa-blogger-mcp-auth --no-browser
+# Via npx (Windows, macOS, Linux, Android Termux; --allow-git=all supports npm 12+)
+npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp auth
 
-# Option B: via uvx (Desktop)
-uvx --from git+https://github.com/Shoikat108/msa-blogger-mcp msa-blogger-mcp-auth
+# Via uvx (Python uv)
+uvx --from git+https://github.com/Shoikat108/msa-blogger-mcp msa-blogger-mcp auth
 
-# Option C: via pip / Python (Android/Termux/Desktop)
-pip install git+https://github.com/Shoikat108/msa-blogger-mcp.git
-msa-blogger-mcp-auth --no-browser
+# Headless SSH / Termux (paste redirect URL from any phone/laptop browser):
+npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp auth --manual --print-env
 ```
 
-Open the printed Google sign-in link in your browser. Once approved, `token.json` is saved locally in `~/.msa-blogger-mcp/token.json`.
-
-> **Zero-File Mode (Sandboxed Android Apps / Docker / Cloud):** You can also skip `token.json` completely and pass `BLOGGER_CLIENT_ID`, `BLOGGER_CLIENT_SECRET`, and `BLOGGER_REFRESH_TOKEN` (or `BLOGGER_TOKEN_JSON`) directly as environment variables.
+What `msa-blogger-mcp auth` does automatically:
+1. Guides you through OAuth login via a temporary local `127.0.0.1` callback server (plus simultaneous copy-paste fallback for Termux/headless SSH).
+2. Exchanges the code for a `refresh_token` and saves credentials securely in **`~/.config/msa-blogger-mcp/token.json`** with **`0600` permissions**.
+3. Auto-discovers your Blogger blogs (`list_blogs`) and saves your default `BLOGGER_BLOG_ID` in `~/.config/msa-blogger-mcp/config.env`.
 
 ---
 
-## Step 2: Plug-and-Play Configurations for Every App
+## Plug-and-Play Client Configurations
 
-### 0. Native AntiGem Plugin (Android — 1-Tap Install, Zero Python/Node Required!)
+### 1. Native AntiGem Plugin (Android — 1-Tap Install, Zero Python/Node Required!)
 
-This repository is an official **AntiGem Plugin Repository** (`antigem-plugins.json` + `antigem-plugin/`) with 14 native MCP tools and 2 built-in `/plu:` skills (`blogger_setup` and `blogger_automation`).
+1. Open AntiGem → **Settings → Custom AntiGem Plugins → Repositories → Add Repository**.
+2. Enter `Shoikat108/msa-blogger-mcp` and tap **MSA Blogger MCP → Install** (or download `msa-blogger-mcp.zip` from [Releases](https://github.com/Shoikat108/msa-blogger-mcp/releases/latest) → **Install ZIP**).
+3. Enable it under **MCP Settings → Custom AntiGem Plugin MCP → MSA Blogger MCP**.
+4. Run `/plu:msa-blogger-mcp:blogger_setup` in chat (supports 1-call `blogger_configure({ "import_from_dir": "~/.config/msa-blogger-mcp" })`).
 
-**Option A — Auto-Updating Plugin Repository (Recommended):**
-1. Open AntiGem **Settings → Custom AntiGem Plugins → Repositories → Add Repository**.
-2. Enter:
-   ```text
-   Shoikat108/msa-blogger-mcp
-   ```
-3. Tap **MSA Blogger MCP → Install**.
-4. Open **MCP settings → Custom AntiGem Plugin MCP → choose MSA Blogger MCP**.
-5. In chat, type `/plu:msa-blogger-mcp:blogger_setup` (or call `blogger_configure` directly — supports one-click `import_from_dir: "~/blogger-mcp"` or manual OAuth/GitHub setup).
+### 2. Claude Desktop / Cursor / Windsurf / Cline / AntiGem (`stdio`)
 
-**Option B — Direct ZIP Install:**
-1. Download `msa-blogger-mcp.zip` from [GitHub Releases](https://github.com/Shoikat108/msa-blogger-mcp/releases/latest).
-2. Open AntiGem **Settings → Custom AntiGem Plugins → Install ZIP** and pick the downloaded file.
-3. Attach it via **MCP settings → Custom AntiGem Plugin MCP → MSA Blogger MCP**.
+If you ran `msa-blogger-mcp auth`, tokens are loaded automatically from `~/.config/msa-blogger-mcp/`:
 
-### 1. AntiGem (Android) — Standard MCP (`mcp_config.json`)
-
-**Option A (Zero-Install via `npx` — Works Immediately on AntiGem / npm 12+):**
 ```json
 {
   "mcpServers": {
@@ -113,83 +99,14 @@ This repository is an official **AntiGem Plugin Repository** (`antigem-plugins.j
       ],
       "env": {
         "BLOGGER_BLOG_ID": "YOUR_NUMERIC_BLOG_ID",
-        "GITHUB_TOKEN": "YOUR_GITHUB_PAT",
-        "GITHUB_REPO": "your-username/your-blog-images-repo",
-        "GITHUB_BRANCH": "main",
-        "BLOGGER_BLOG_DOMAINS": "yourdomain.com,yourblog.blogspot.com"
+        "GITHUB_TOKEN": "OPTIONAL_GITHUB_PAT_FOR_IMAGE_CDN",
+        "GITHUB_REPO": "your-username/your-blog-images-repo"
       }
     }
   }
 }
 ```
-*(Using npm 10/11? You can omit `"--allow-git=all"`.)*
-
-**Option B (Pure Python after `pip install git+https://github.com/Shoikat108/msa-blogger-mcp.git` — Fastest Startup on Android):**
-```json
-{
-  "mcpServers": {
-    "msa-blogger-mcp": {
-      "command": "python3",
-      "args": ["-m", "msa_blogger_mcp"],
-      "env": {
-        "BLOGGER_BLOG_ID": "YOUR_NUMERIC_BLOG_ID",
-        "GITHUB_TOKEN": "YOUR_GITHUB_PAT",
-        "GITHUB_REPO": "your-username/your-blog-images-repo",
-        "GITHUB_BRANCH": "main",
-        "BLOGGER_BLOG_DOMAINS": "yourdomain.com,yourblog.blogspot.com"
-      }
-    }
-  }
-}
-```
-
-### 2. Claude Desktop / Cursor / Windsurf / Cline / Cherry Studio
-
-**Using `npx` (Works anywhere Node.js + Python 3.9+ are installed):**
-```json
-{
-  "mcpServers": {
-    "msa-blogger-mcp": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "--allow-git=all",
-        "github:Shoikat108/msa-blogger-mcp"
-      ],
-      "env": {
-        "BLOGGER_BLOG_ID": "YOUR_NUMERIC_BLOG_ID",
-        "GITHUB_TOKEN": "YOUR_GITHUB_PAT",
-        "GITHUB_REPO": "your-username/your-blog-images-repo",
-        "GITHUB_BRANCH": "main",
-        "BLOGGER_BLOG_DOMAINS": "yourdomain.com,yourblog.blogspot.com"
-      }
-    }
-  }
-}
-```
-
-**Using `uvx` (Python-only runner, no Node.js required):**
-```json
-{
-  "mcpServers": {
-    "msa-blogger-mcp": {
-      "command": "uvx",
-      "args": [
-        "--from",
-        "git+https://github.com/Shoikat108/msa-blogger-mcp",
-        "msa-blogger-mcp"
-      ],
-      "env": {
-        "BLOGGER_BLOG_ID": "YOUR_NUMERIC_BLOG_ID",
-        "GITHUB_TOKEN": "YOUR_GITHUB_PAT",
-        "GITHUB_REPO": "your-username/your-blog-images-repo",
-        "GITHUB_BRANCH": "main",
-        "BLOGGER_BLOG_DOMAINS": "yourdomain.com,yourblog.blogspot.com"
-      }
-    }
-  }
-}
-```
+*(Prefer `uvx` without Node.js? Replace `"command": "npx", "args": [...]` with `"command": "uvx", "args": ["--from", "git+https://github.com/Shoikat108/msa-blogger-mcp", "msa-blogger-mcp"]`.)*
 
 ### 3. VS Code (`.vscode/mcp.json`)
 
@@ -205,106 +122,115 @@ This repository is an official **AntiGem Plugin Repository** (`antigem-plugins.j
         "github:Shoikat108/msa-blogger-mcp"
       ],
       "env": {
-        "BLOGGER_BLOG_ID": "YOUR_NUMERIC_BLOG_ID",
-        "GITHUB_TOKEN": "YOUR_GITHUB_PAT",
-        "GITHUB_REPO": "your-username/your-blog-images-repo",
-        "GITHUB_BRANCH": "main",
-        "BLOGGER_BLOG_DOMAINS": "yourdomain.com,yourblog.blogspot.com"
+        "BLOGGER_BLOG_ID": "YOUR_NUMERIC_BLOG_ID"
       }
     }
   }
 }
 ```
 
-### 4. Streamable HTTP & SSE Mode (Android URL Clients, Web Apps, Remote & Docker)
-
-Start the built-in HTTP + SSE server locally (Termux / Desktop) or on a cloud host:
+### 4. Streamable HTTP (`/mcp`) & Legacy SSE (`/sse`) / Docker
 
 ```bash
-# Via npx
-npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp --transport http --host 127.0.0.1 --port 8765 --api-key YOUR_SECRET_KEY
-
-# Or via pip / Python
+# Local HTTP + SSE server with Bearer API key protection
 msa-blogger-mcp --transport http --host 127.0.0.1 --port 8765 --api-key YOUR_SECRET_KEY
 ```
-
-Available endpoints (served simultaneously on one port):
-- **Streamable HTTP MCP:** `POST http://127.0.0.1:8765/mcp`
-- **Legacy SSE MCP:** `GET http://127.0.0.1:8765/sse` (messages via `POST /messages?sessionId=...`)
+- **Streamable HTTP:** `POST http://127.0.0.1:8765/mcp`
+- **Legacy SSE:** `GET http://127.0.0.1:8765/sse` (`POST /messages?sessionId=...`)
 - **Health Check:** `GET http://127.0.0.1:8765/health`
 
-Connect any HTTP/SSE MCP client (VS Code, Cherry Studio, ChatBox, Android/Web MCP apps):
-```json
-{
-  "servers": {
-    "msa-blogger-mcp": {
-      "type": "http",
-      "url": "http://127.0.0.1:8765/mcp",
-      "headers": {
-        "Authorization": "Bearer YOUR_SECRET_KEY"
-      }
-    }
-  }
-}
-```
-
-### 5. Docker Self-Hosting (Cloud / Remote Mobile Access)
-
-```bash
-docker build -t msa-blogger-mcp https://github.com/Shoikat108/msa-blogger-mcp.git
-docker run -d -p 8765:8765 \
-  -e BLOGGER_BLOG_ID="YOUR_NUMERIC_BLOG_ID" \
-  -e BLOGGER_CLIENT_ID="YOUR_GOOGLE_CLIENT_ID" \
-  -e BLOGGER_CLIENT_SECRET="YOUR_GOOGLE_CLIENT_SECRET" \
-  -e BLOGGER_REFRESH_TOKEN="YOUR_GOOGLE_REFRESH_TOKEN" \
-  -e GITHUB_TOKEN="YOUR_GITHUB_PAT" \
-  -e GITHUB_REPO="your-username/your-blog-images-repo" \
-  -e MCP_API_KEY="YOUR_SECRET_KEY" \
-  msa-blogger-mcp
-```
-
-### 6. Direct Zero-Install `git clone` (`run.py`)
-
-```bash
-git clone https://github.com/Shoikat108/msa-blogger-mcp.git
-cd msa-blogger-mcp
-cp .env.example .env
-# Edit .env, place credentials.json, authorize, then run:
-python3 -m msa_blogger_mcp.auth_setup --no-browser
-python3 run.py
-```
-
 ---
 
-## Environment Variables
+## Complete MCP Tools Reference (29 Tools + 1 Resource)
 
-| Variable | Required | Default | Description |
+### A. Blog Discovery (2)
+
+| Tool | Safety | Parameters | Description |
 |---|---|---|---|
-| `BLOGGER_BLOG_ID` | Yes | *(none)* | Your Google Blogger numeric Blog ID |
-| `GITHUB_TOKEN` | For image uploads | *(none)* | GitHub PAT with repo `Contents: Read & Write` access |
-| `GITHUB_REPO` | For image uploads | *(none)* | Public GitHub repo (`owner/repo`) for jsDelivr CDN hosting |
-| `GITHUB_BRANCH` | No | `main` | Branch in `GITHUB_REPO` |
-| `BLOGGER_BLOG_DOMAINS` | No | `blogspot.com` | Comma-separated blog domains used by `audit_fb_blogger_urls` |
-| `BLOGGER_CLIENT_ID` | Zero-file OAuth | *(none)* | Google OAuth Client ID (alternative to `token.json`) |
-| `BLOGGER_CLIENT_SECRET` | Zero-file OAuth | *(none)* | Google OAuth Client Secret (alternative to `token.json`) |
-| `BLOGGER_REFRESH_TOKEN` | Zero-file OAuth | *(none)* | Google OAuth Refresh Token (alternative to `token.json`) |
-| `BLOGGER_TOKEN_JSON` | Zero-file OAuth | *(none)* | Raw JSON or base64-encoded `token.json` string |
-| `MCP_API_KEY` | For HTTP/SSE auth | *(none)* | Protects `/mcp`, `/sse`, `/messages` with Bearer token |
-| `MCP_TRANSPORT` | No | `stdio` | Default transport (`stdio`, `http`, or `sse`) |
-| `HOST` / `PORT` | No | `127.0.0.1` / `8765` | Bind host and port in HTTP/SSE mode |
-| `BLOGGER_DATA_DIR` | No | `~/.msa-blogger-mcp` | Local directory for `token.json`, `credentials.json`, `BLOGGER_MEMORY.md`, `fb_shared.json`, and `fb_tmp/` |
-| `MSA_BLOGGER_PYTHON` | No | Auto-detected | Optional explicit path to `python3` for the `npx` launcher |
+| `list_blogs` | `readOnly` | *(none)* | List all Blogger blogs on your account (`blog_id`, `name`, `url`, `posts_count`, `pages_count`) |
+| `get_blog_info` | `readOnly` | `blog_id?`, `blog_url?` | Get blog metadata, post/page totals, and locale by ID or public URL |
+
+### B. Post Management (11)
+
+| Tool | Safety | Parameters | Description |
+|---|---|---|---|
+| `list_posts` | `readOnly` | `status?` (`all`\|`live`\|`draft`\|`scheduled`), `labels?`, `max_results?`, `page_token?`, `order_by?`, `include_body?`, `blog_id?` | List posts with filters, pagination, and compact excerpts |
+| `search_posts` | `readOnly` | **`query`**, `max_results?`, `order_by?`, `include_body?`, `blog_id?` | Full-text search across blog posts |
+| `get_post` | `readOnly` | `post_id?`, `path?`, `include_body?`, `verbose?`, `blog_id?` | Fetch a single post (including drafts/scheduled) by ID or URL path |
+| `create_post` | `is_draft=true` default, `dry_run` | **`title`**, **`html_content`**, `labels?`, `is_draft?` (`true`), `publish_date_iso?`, `custom_meta_data?`, `reader_comments?`, `dry_run?`, `blog_id?` | Create a draft, scheduled, or live post safely |
+| `update_post` | Partial `PATCH`, `dry_run` | **`post_id`**, `title?`, `html_content?`, `labels?`, `published?`, `custom_meta_data?`, `reader_comments?`, `dry_run?`, `blog_id?` | Patch only specified fields without wiping omitted metadata |
+| `publish_post` | `idempotent`, `dry_run` | **`post_id`**, `publish_date_iso?`, `dry_run?`, `blog_id?` | Publish a draft immediately or schedule for a future RFC 3339 date |
+| `revert_post_to_draft` | `idempotent`, `dry_run` | **`post_id`**, `dry_run?`, `blog_id?` | Safely unpublish/unschedule a post back to `DRAFT` |
+| `delete_post` | `destructive`, **`confirm=true`**, `dry_run` | **`post_id`**, `confirm?`, `use_trash?`, `dry_run?`, `blog_id?` | Permanently delete (or move to trash) a post; blocked unless `confirm: true` |
+| `create_blogger_post` | `is_draft=true`, `dry_run` | **`title`**, **`html_content`**, `labels?`, `publish_date_iso?`, `dry_run?` | Workflow alias returning human-readable Draft ID & Blogger Edit URL |
+| `schedule_blogger_post` | `idempotent` | **`post_id`**, **`publish_date_iso`** | Workflow alias scheduling an existing draft |
+| `list_recent_posts` | `readOnly` | `max_results?` (`5`) | Concise bulleted list of recent posts |
+
+### C. Static Page Management (5)
+
+| Tool | Safety | Parameters | Description |
+|---|---|---|---|
+| `list_pages` | `readOnly` | `status?` (`all`\|`live`\|`draft`), `max_results?`, `page_token?`, `include_body?`, `blog_id?` | List static pages (About, Contact, Privacy Policy, etc.) |
+| `get_page` | `readOnly` | **`page_id`**, `include_body?`, `blog_id?` | Fetch a static page by `page_id` |
+| `create_page` | `is_draft=true` default, `dry_run` | **`title`**, **`html_content`**, `is_draft?` (`true`), `dry_run?`, `blog_id?` | Create a static page safely as draft by default |
+| `update_page` | Partial `PATCH`, `dry_run` | **`page_id`**, `title?`, `html_content?`, `publish?`, `revert?`, `dry_run?`, `blog_id?` | Patch static page title/content or publish/revert status |
+| `delete_page` | `destructive`, **`confirm=true`**, `dry_run` | **`page_id`**, `confirm?`, `use_trash?`, `dry_run?`, `blog_id?` | Delete a static page; blocked unless `confirm: true` |
+
+### D. Taxonomy & Moderation Utilities (2)
+
+| Tool | Safety | Parameters | Description |
+|---|---|---|---|
+| `list_labels` | `readOnly` | `status?` (`all`\|`live`\|`draft`\|`scheduled`), `blog_id?` | Aggregate all post labels sorted by post count for SEO consistency |
+| `list_comments` | `readOnly` | `post_id?`, `status?` (`live`\|`pending`\|`spam`\|`emptied`), `max_results?`, `page_token?`, `blog_id?` | Read-only comment moderation listing per post or blog-wide |
+
+### E. Metadata-Free Media CDN, Persistent Memory & Social Audit (9)
+
+| Tool | Safety | Parameters | Description |
+|---|---|---|---|
+| `upload_image` | Sanitized Upload | **`image_path`**, `delete_after_upload?` (`true`) | Strip EXIF/XMP/IPTC/C2PA metadata from PNG/JPEG/WebP/SVG -> GitHub/jsDelivr CDN |
+| `upload_svg_diagram` | Sanitized Upload | **`svg_code`**, **`filename`** | Strip XML comments & `<metadata>` from raw SVG -> GitHub/jsDelivr CDN |
+| `read_blog_memory` | `readOnly` | *(none)* | Read persistent local `BLOGGER_MEMORY.md` |
+| `append_blog_memory` | Local Write | **`entry`** | Append a timestamped entry to `BLOGGER_MEMORY.md` |
+| `update_blog_memory` | Local Write + `.bak` | **`content`** | Replace `BLOGGER_MEMORY.md` with automatic `.bak` backup |
+| `get_unshared_fb_posts` | `readOnly` | `limit?` (`50`), `status_filter?` (`ALL`\|`LIVE`\|`SCHEDULED`) | Return Blogger posts not yet recorded in `fb_shared.json` |
+| `audit_fb_blogger_urls` | `readOnly` | **`urls`** (`string[]`) | Classify social post links (`KEEP_ACTIVE_BLOGGER` vs `DELETE_DEAD_BLOGGER_POST` 404) |
+| `download_image_for_fb` | Local Write | **`image_url`**, `filename?` | Download raster featured image, strip metadata, save to `fb_tmp/` |
+| `mark_fb_shared` | `idempotent` | **`post_id`**, `title?`, `blog_url?`, `fb_scheduled_time?`, `cleanup_image_path?` | Lock shared post ID against duplicate social posts & clean temp image |
+
+### Resource (1)
+- `blogger://memory` (`text/markdown`) — Exposes persistent `BLOGGER_MEMORY.md` guidelines and post log.
 
 ---
 
-## Security & Privacy
+## Real-World Prompt Examples
 
-- **Credentials Stay Local:** OAuth tokens (`token.json`), client secrets (`credentials.json`), `.env` files, and local memory logs are strictly blocked by `.gitignore`.
-- **Optional Bearer Auth for HTTP/SSE:** Set `MCP_API_KEY` whenever binding to `0.0.0.0` or deploying remotely.
-- **No Telemetry:** Zero analytics or third-party tracking requests.
-- **Metadata Stripping:** PNG, JPEG, and WebP uploads strip EXIF, XMP, IPTC, and C2PA/JUMBF metadata automatically.
+Once connected to Claude Desktop, Cursor, VS Code, or AntiGem, try typing:
+
+1. **Draft an SEO Tutorial Safely (Never Auto-Publishes):**
+   > *"Check my existing categories with `list_labels`, draft a 1,200-word clean HTML tutorial on 'AutoCAD Paper Space Viewport Scaling in 4 Steps' using matching labels, and save it safely as a Blogger draft via `create_post`."*
+2. **Batch-Standardize Labels Without Touching HTML Content:**
+   > *"List my last 5 posts with `list_posts`, preview adding the label `Engineering Guide` to any AutoCAD post using `update_post` with `dry_run: true`, and apply the patch after showing me the preview."*
+3. **Audit Drafts, Static Pages & Broken Social Links:**
+   > *"Show me all unfinished drafts (`list_posts` with `status: 'draft'`), check my static pages (`list_pages`), and audit these 5 URLs from our Facebook Page with `audit_fb_blogger_urls` to see if any point to deleted 404 posts."*
 
 ---
+
+## Troubleshooting FAQ
+
+| Symptom / Error | Cause | Exact Fix |
+|---|---|---|
+| `Blogger API v3 is not enabled in your Google Cloud project (HTTP 403)` | Blogger API v3 is disabled on your Google Cloud project | Open [Blogger API Library](https://console.cloud.google.com/apis/library/blogger.googleapis.com), click **Enable**, wait 60s, and retry |
+| `Google OAuth refresh token has expired or been revoked (invalid_grant)` | Google OAuth Consent Screen is in "Testing" mode (7-day token expiry) or access was revoked | Run `msa-blogger-mcp auth` to re-authorize; optionally set your Google Cloud OAuth app to **In production** (personal use needs no verification for your own account) |
+| `Blog not found (HTTP 404)` | `BLOGGER_BLOG_ID` is missing or set to the URL instead of the numeric ID | Call the `list_blogs` tool (or check `https://www.blogger.com/blog/posts/<NUMERIC_ID>`) and update `BLOGGER_BLOG_ID` |
+| `npm error code EALLOWGIT` on npm 12+ | npm 12 blocks git URLs unless `--allow-git=all` is passed | Include `"--allow-git=all"` in `npx` args (as shown above), or use `uvx` / `pip install git+https://github.com/Shoikat108/msa-blogger-mcp.git` |
+| `Safety guardrail blocked delete_post` | AI attempted deletion without explicit confirmation | Pass `dry_run: true` to inspect first, then pass `confirm: true` (and optionally `use_trash: true`) |
+
+---
+
+## Security & Community
+
+- **Credentials Stay Local:** OAuth tokens are stored locally in `~/.config/msa-blogger-mcp/` (`0600` permissions) and blocked by `.gitignore`. See [SECURITY.md](SECURITY.md).
+- **Contributing & Tests:** Run `pytest -v` (or `python3 -m unittest discover -s tests -v`) and `python3 scripts/lint.py` with zero live credentials needed. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
