@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from collections import Counter
 from datetime import datetime
@@ -447,7 +448,7 @@ class BloggerMCPServer:
     # -------------------------------------------------------------------------
 
     def tool_list_blogs(self, args: Dict[str, Any]) -> Tuple[str, bool]:
-        data, err = self._api("GET", "/users/self/blogs?view=ADMIN", context="List blogs")
+        data, err = self._api("GET", "/users/self/blogs", context="List blogs")
         if err:
             return err, True
         assert data is not None

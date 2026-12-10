@@ -20,10 +20,7 @@ if str(SRC_DIR) not in sys.path:
 
 from msa_blogger_mcp import __version__  # noqa: E402
 from msa_blogger_mcp.auth_setup import _extract_code_from_input  # noqa: E402
-from msa_blogger_mcp.client import (  # noqa: E402
-    format_google_api_error,
-    http_request_with_retry,
-)
+from msa_blogger_mcp.client import format_google_api_error  # noqa: E402
 from msa_blogger_mcp.config import secure_write_file  # noqa: E402
 from msa_blogger_mcp.server import (  # noqa: E402
     TOOLS,

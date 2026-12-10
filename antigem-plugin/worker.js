@@ -506,7 +506,7 @@ async function handleTool(tool, args) {
 
   // --- Blog Discovery ---
   if (tool === "list_blogs") {
-    const data = await bloggerApi("GET", "/users/self/blogs?view=ADMIN", undefined, "List blogs");
+    const data = await bloggerApi("GET", "/users/self/blogs", undefined, "List blogs");
     const blogs = (data.items || []).map((b) => ({
       blog_id: String(b.id || ""),
       name: b.name || "",
