@@ -15,10 +15,10 @@ Works out of the box across **Android (AntiGem, Termux, mobile MCP apps)**, **De
 
 | Environment / App | Recommended Connection | Transport |
 |---|---|---|
-| **AntiGem (Android)** | `npx -y github:Shoikat108/msa-blogger-mcp` or `python3 -m msa_blogger_mcp` | `stdio` or `http` |
+| **AntiGem (Android)** | `npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp` or `python3 -m msa_blogger_mcp` | `stdio` or `http` |
 | **Termux / Android MCP Apps** | `npx`, `pip install git+...`, `python3 run.py`, or local server `http://127.0.0.1:8765/mcp` | `stdio`, `http`, `sse` |
-| **Claude Desktop (Win/macOS/Linux)** | `npx -y github:Shoikat108/msa-blogger-mcp` or `uvx` | `stdio` |
-| **Cursor / Windsurf / Cline / Zed** | `npx -y github:Shoikat108/msa-blogger-mcp` or `uvx` | `stdio` |
+| **Claude Desktop (Win/macOS/Linux)** | `npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp` or `uvx` | `stdio` |
+| **Cursor / Windsurf / Cline / Zed** | `npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp` or `uvx` | `stdio` |
 | **VS Code (Copilot MCP)** | `npx`, `uvx`, or `http://127.0.0.1:8765/mcp` | `stdio` or `http` |
 | **Web / Mobile URL-Only MCP Clients** | Docker / Cloud self-host -> `https://your-host/mcp` or `/sse` | Streamable HTTP & SSE |
 
@@ -59,8 +59,8 @@ Works out of the box across **Android (AntiGem, Termux, mobile MCP apps)**, **De
 2. Run the one-time OAuth login using whichever tool you already have installed:
 
 ```bash
-# Option A: via npx (Android/AntiGem/Termux/Windows/macOS/Linux)
-npx -y --package=github:Shoikat108/msa-blogger-mcp msa-blogger-mcp-auth --no-browser
+# Option A: via npx (Android/AntiGem/Termux/Windows/macOS/Linux; --allow-git=all supports npm 12+)
+npx -y --allow-git=all --package=github:Shoikat108/msa-blogger-mcp msa-blogger-mcp-auth --no-browser
 
 # Option B: via uvx (Desktop)
 uvx --from git+https://github.com/Shoikat108/msa-blogger-mcp msa-blogger-mcp-auth
@@ -80,7 +80,7 @@ Open the printed Google sign-in link in your browser. Once approved, `token.json
 
 ### 1. AntiGem (Android) — `mcp_config.json`
 
-**Option A (Zero-Install via `npx` — Works Immediately on AntiGem):**
+**Option A (Zero-Install via `npx` — Works Immediately on AntiGem / npm 12+):**
 ```json
 {
   "mcpServers": {
@@ -88,6 +88,7 @@ Open the printed Google sign-in link in your browser. Once approved, `token.json
       "command": "npx",
       "args": [
         "-y",
+        "--allow-git=all",
         "github:Shoikat108/msa-blogger-mcp"
       ],
       "env": {
@@ -101,6 +102,7 @@ Open the printed Google sign-in link in your browser. Once approved, `token.json
   }
 }
 ```
+*(Using npm 10/11? You can omit `"--allow-git=all"`.)*
 
 **Option B (Pure Python after `pip install git+https://github.com/Shoikat108/msa-blogger-mcp.git` — Fastest Startup on Android):**
 ```json
@@ -131,6 +133,7 @@ Open the printed Google sign-in link in your browser. Once approved, `token.json
       "command": "npx",
       "args": [
         "-y",
+        "--allow-git=all",
         "github:Shoikat108/msa-blogger-mcp"
       ],
       "env": {
@@ -178,6 +181,7 @@ Open the printed Google sign-in link in your browser. Once approved, `token.json
       "command": "npx",
       "args": [
         "-y",
+        "--allow-git=all",
         "github:Shoikat108/msa-blogger-mcp"
       ],
       "env": {
@@ -198,7 +202,7 @@ Start the built-in HTTP + SSE server locally (Termux / Desktop) or on a cloud ho
 
 ```bash
 # Via npx
-npx -y github:Shoikat108/msa-blogger-mcp --transport http --host 127.0.0.1 --port 8765 --api-key YOUR_SECRET_KEY
+npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp --transport http --host 127.0.0.1 --port 8765 --api-key YOUR_SECRET_KEY
 
 # Or via pip / Python
 msa-blogger-mcp --transport http --host 127.0.0.1 --port 8765 --api-key YOUR_SECRET_KEY
