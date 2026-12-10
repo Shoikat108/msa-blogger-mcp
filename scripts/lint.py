@@ -107,13 +107,13 @@ def _check_ruff_equivalents(py_file: Path, src: str, tree: ast.AST) -> list[str]
 def main() -> int:
     errors = []
 
-    # 1. AST, Ruff-equivalent & stdout-purity check on Python files
+    # 1. AST (enforcing Python 3.9 grammar compatibility), Ruff-equivalent & stdout-purity check
     for py_file in iter_python_files():
         src = py_file.read_text(encoding="utf-8")
         try:
-            tree = ast.parse(src, filename=str(py_file))
+            tree = ast.parse(src, filename=str(py_file), feature_version=(3, 9))
         except SyntaxError as err:
-            errors.append(f"SyntaxError in {py_file}: {err}")
+            errors.append(f"SyntaxError (py39 target) in {py_file}: {err}")
             continue
 
         errors.extend(_check_ruff_equivalents(py_file, src, tree))

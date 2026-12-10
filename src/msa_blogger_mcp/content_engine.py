@@ -475,14 +475,17 @@ def html_to_markdown(raw_html: str) -> str:
     s = re.sub(r"<br\b[^>]*/?>", "\n", s, flags=re.IGNORECASE)
 
     # Lists & Blockquotes
+    def _clean_li(raw_item: str) -> str:
+        return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", raw_item)).strip()
+
     def _conv_ul(m: re.Match) -> str:
         items = re.findall(r"<li\b[^>]*>(.*?)</li>", m.group(1), flags=re.DOTALL | re.IGNORECASE)
-        lines_out = [f"- {re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', it)).strip()}" for it in items]
+        lines_out = [f"- {_clean_li(it)}" for it in items]
         return "\n\n" + "\n".join(lines_out) + "\n\n"
 
     def _conv_ol(m: re.Match) -> str:
         items = re.findall(r"<li\b[^>]*>(.*?)</li>", m.group(1), flags=re.DOTALL | re.IGNORECASE)
-        lines_out = [f"{idx}. {re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', it)).strip()}" for idx, it in enumerate(items, 1)]
+        lines_out = [f"{idx}. {_clean_li(it)}" for idx, it in enumerate(items, 1)]
         return "\n\n" + "\n".join(lines_out) + "\n\n"
 
     s = re.sub(r"<ul\b[^>]*>(.*?)</ul>", _conv_ul, s, flags=re.DOTALL | re.IGNORECASE)
