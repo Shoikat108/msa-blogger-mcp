@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "msa-blogger-mcp"
-version = "1.0.0"
+version = "1.1.0"
 description = "Zero-dependency Model Context Protocol (MCP) server for Google Blogger publishing, scheduling, metadata-free GitHub/jsDelivr image & SVG hosting, persistent blog memory, and Facebook cross-post deduplication/auditing."
 readme = "README.md"
 license = { text = "MIT" }

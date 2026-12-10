@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Zero-dependency Model Context Protocol (MCP) stdio server for Google Blogger automation."""
+"""Universal zero-dependency MCP server for Google Blogger automation (stdio, Streamable HTTP & SSE)."""
 
 import argparse
 import base64
 import html
 import json
 import os
+import queue
 import re
 import shutil
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__
 from .config import load_settings
@@ -176,6 +180,22 @@ def http_request(method: str, url: str, headers=None, data=None, timeout: int = 
 class BloggerMCPServer:
     def __init__(self) -> None:
         self.cfg = load_settings()
+        self._mem_token: Optional[Dict[str, Any]] = None
+        self._lock = threading.Lock()
+        self._dispatch = {
+            "upload_image": self.tool_upload_image,
+            "upload_svg_diagram": self.tool_upload_svg_diagram,
+            "read_blog_memory": self.tool_read_blog_memory,
+            "append_blog_memory": self.tool_append_blog_memory,
+            "update_blog_memory": self.tool_update_blog_memory,
+            "create_blogger_post": self.tool_create_blogger_post,
+            "schedule_blogger_post": self.tool_schedule_blogger_post,
+            "list_recent_posts": self.tool_list_recent_posts,
+            "get_unshared_fb_posts": self.tool_get_unshared_fb_posts,
+            "audit_fb_blogger_urls": self.tool_audit_fb_blogger_urls,
+            "download_image_for_fb": self.tool_download_image_for_fb,
+            "mark_fb_shared": self.tool_mark_fb_shared,
+        }
 
     def _reload_cfg(self) -> Dict[str, Any]:
         self.cfg = load_settings()
@@ -233,31 +253,69 @@ class BloggerMCPServer:
             return cdn_url, False
         return f"GitHub upload failed ({status}): {text}", True
 
-    def _get_access_token(self) -> str:
-        token_file: Path = self.cfg["token_file"]
-        if not token_file.is_file():
-            raise RuntimeError(
-                f"OAuth token file not found at {token_file}. Run `msa-blogger-mcp-auth` first to authorize."
-            )
-        with token_file.open("r", encoding="utf-8") as fh:
-            tok = json.load(fh)
+    def _load_env_token(self) -> Optional[Dict[str, Any]]:
+        raw_tok_json = str(self.cfg.get("token_json", "")).strip()
+        if raw_tok_json:
+            try:
+                if raw_tok_json.startswith("{"):
+                    return json.loads(raw_tok_json)
+                return json.loads(base64.b64decode(raw_tok_json).decode("utf-8"))
+            except Exception as err:
+                raise RuntimeError(f"Invalid BLOGGER_TOKEN_JSON format: {err}")
 
-        if time.time() >= tok.get("expires_at", 0):
-            body = urllib.parse.urlencode({
-                "client_id": tok["client_id"],
-                "client_secret": tok["client_secret"],
-                "refresh_token": tok["refresh_token"],
-                "grant_type": "refresh_token",
-            }).encode("utf-8")
-            status, text = http_request("POST", tok["token_uri"], data=body)
-            if status != 200:
-                raise RuntimeError(f"OAuth token refresh failed ({status}): {text}")
-            new_tok = json.loads(text)
-            tok["access_token"] = new_tok["access_token"]
-            tok["expires_at"] = time.time() + int(new_tok.get("expires_in", 3600)) - 60
-            with token_file.open("w", encoding="utf-8") as fh:
-                json.dump(tok, fh, indent=2)
-        return tok["access_token"]
+        cid = str(self.cfg.get("client_id", "")).strip()
+        csec = str(self.cfg.get("client_secret", "")).strip()
+        rtok = str(self.cfg.get("refresh_token", "")).strip()
+        if cid and csec and rtok:
+            return {
+                "access_token": "",
+                "refresh_token": rtok,
+                "token_uri": str(self.cfg.get("token_uri", "https://oauth2.googleapis.com/token")),
+                "client_id": cid,
+                "client_secret": csec,
+                "expires_at": 0,
+            }
+        return None
+
+    def _get_access_token(self) -> str:
+        with self._lock:
+            token_file: Path = self.cfg["token_file"]
+            persist_to_file = False
+
+            if self._mem_token is not None:
+                tok = self._mem_token
+            elif token_file.is_file():
+                with token_file.open("r", encoding="utf-8") as fh:
+                    tok = json.load(fh)
+                persist_to_file = True
+            else:
+                env_tok = self._load_env_token()
+                if env_tok is None:
+                    raise RuntimeError(
+                        f"OAuth credentials not found. Either run `msa-blogger-mcp-auth` to create {token_file}, "
+                        "or set BLOGGER_CLIENT_ID + BLOGGER_CLIENT_SECRET + BLOGGER_REFRESH_TOKEN (or BLOGGER_TOKEN_JSON)."
+                    )
+                tok = env_tok
+
+            if time.time() >= tok.get("expires_at", 0) or not tok.get("access_token"):
+                body = urllib.parse.urlencode({
+                    "client_id": tok["client_id"],
+                    "client_secret": tok["client_secret"],
+                    "refresh_token": tok["refresh_token"],
+                    "grant_type": "refresh_token",
+                }).encode("utf-8")
+                status, text = http_request("POST", tok.get("token_uri", "https://oauth2.googleapis.com/token"), data=body)
+                if status != 200:
+                    raise RuntimeError(f"OAuth token refresh failed ({status}): {text}")
+                new_tok = json.loads(text)
+                tok["access_token"] = new_tok["access_token"]
+                tok["expires_at"] = time.time() + int(new_tok.get("expires_in", 3600)) - 60
+                if persist_to_file:
+                    with token_file.open("w", encoding="utf-8") as fh:
+                        json.dump(tok, fh, indent=2)
+                else:
+                    self._mem_token = tok
+            return tok["access_token"]
 
     def _fetch_all_blogger_posts(
         self, status_query: str = "status=LIVE&status=SCHEDULED", fetch_bodies: bool = False, max_pages: int = 15
@@ -687,6 +745,67 @@ class BloggerMCPServer:
 
         return f"Post ID {post_id} recorded as shared (total shared: {len(shared)}).{cleanup_note}", False
 
+    def handle_jsonrpc(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Process one JSON-RPC 2.0 MCP message and return a response dict (or None for notifications)."""
+        req_id = req.get("id")
+        method = req.get("method", "")
+        params = req.get("params") or {}
+
+        if req_id is None:
+            return None
+
+        if method == "initialize":
+            ver = params.get("protocolVersion", "2024-11-05")
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": ver,
+                    "capabilities": {"tools": {}, "resources": {}},
+                    "serverInfo": {"name": "msa-blogger-mcp", "version": __version__},
+                },
+            }
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+        if method == "resources/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}}
+        if method == "resources/read":
+            uri = params.get("uri", "")
+            if uri == "blogger://memory":
+                self._reload_cfg()
+                text, _ = self.tool_read_blog_memory({})
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]
+                    },
+                }
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown resource: {uri}"}}
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
+        if method == "tools/call":
+            name = params.get("name")
+            args = params.get("arguments") or {}
+            self._reload_cfg()
+            handler = self._dispatch.get(name)
+            try:
+                if handler is None:
+                    out, is_err = f"Unknown tool: {name}", True
+                else:
+                    out, is_err = handler(args)
+            except Exception as err:
+                out, is_err = f"Error: {err}", True
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": str(out)}], "isError": is_err},
+            }
+
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
 
 TOOLS = [
     {
@@ -860,28 +979,13 @@ RESOURCES = [
 ]
 
 
-def _send(obj: Dict[str, Any]) -> None:
+def _send_stdio(obj: Dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 
 def serve_stdio() -> None:
     srv = BloggerMCPServer()
-    dispatch = {
-        "upload_image": srv.tool_upload_image,
-        "upload_svg_diagram": srv.tool_upload_svg_diagram,
-        "read_blog_memory": srv.tool_read_blog_memory,
-        "append_blog_memory": srv.tool_append_blog_memory,
-        "update_blog_memory": srv.tool_update_blog_memory,
-        "create_blogger_post": srv.tool_create_blogger_post,
-        "schedule_blogger_post": srv.tool_schedule_blogger_post,
-        "list_recent_posts": srv.tool_list_recent_posts,
-        "get_unshared_fb_posts": srv.tool_get_unshared_fb_posts,
-        "audit_fb_blogger_urls": srv.tool_audit_fb_blogger_urls,
-        "download_image_for_fb": srv.tool_download_image_for_fb,
-        "mark_fb_shared": srv.tool_mark_fb_shared,
-    }
-
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -890,76 +994,234 @@ def serve_stdio() -> None:
             req = json.loads(line)
         except Exception:
             continue
+        resp = srv.handle_jsonrpc(req)
+        if resp is not None:
+            _send_stdio(resp)
 
-        req_id = req.get("id")
-        method = req.get("method", "")
-        params = req.get("params") or {}
 
-        if req_id is None:
-            continue
+def serve_http(host: str, port: int, api_key: str = "") -> None:
+    """Serve MCP over Streamable HTTP (POST /mcp) and Legacy SSE (GET /sse + POST /messages) simultaneously."""
+    srv = BloggerMCPServer()
+    required_key = api_key.strip() or str(srv.cfg.get("mcp_api_key", "")).strip()
+    sse_sessions: Dict[str, "queue.Queue[Optional[Dict[str, Any]]]"] = {}
+    sse_lock = threading.Lock()
 
-        if method == "initialize":
-            ver = params.get("protocolVersion", "2024-11-05")
-            _send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": ver,
-                    "capabilities": {"tools": {}, "resources": {}},
-                    "serverInfo": {"name": "msa-blogger-mcp", "version": __version__},
-                },
-            })
-        elif method == "ping":
-            _send({"jsonrpc": "2.0", "id": req_id, "result": {}})
-        elif method == "tools/list":
-            _send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
-        elif method == "resources/list":
-            _send({"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}})
-        elif method == "resources/read":
-            uri = params.get("uri", "")
-            if uri == "blogger://memory":
-                srv._reload_cfg()
-                text, _ = srv.tool_read_blog_memory({})
-                _send({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]
+    class MCPHTTPHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            sys.stderr.write(f"[msa-blogger-mcp] {self.address_string()} - {fmt % args}\n")
+            sys.stderr.flush()
+
+        def _send_cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, Mcp-Session-Id")
+            self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+
+        def _check_auth(self) -> bool:
+            if not required_key:
+                return True
+            auth = self.headers.get("Authorization", "")
+            xkey = self.headers.get("X-API-Key", "")
+            if auth == f"Bearer {required_key}" or xkey == required_key:
+                return True
+            self._write_json(401, {"error": "Unauthorized. Provide Authorization: Bearer <MCP_API_KEY>."})
+            return False
+
+        def _write_json(self, code: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self._send_cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._send_cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_DELETE(self):
+            self.send_response(204)
+            self._send_cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path in ("/", "/health"):
+                self._write_json(200, {
+                    "status": "ok",
+                    "server": "msa-blogger-mcp",
+                    "version": __version__,
+                    "endpoints": {
+                        "streamable_http": "/mcp",
+                        "sse": "/sse",
+                        "sse_messages": "/messages",
+                        "health": "/health",
                     },
+                    "tools": len(TOOLS),
+                    "resources": len(RESOURCES),
                 })
-            else:
-                _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown resource: {uri}"}})
-        elif method == "prompts/list":
-            _send({"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}})
-        elif method == "tools/call":
-            name = params.get("name")
-            args = params.get("arguments") or {}
-            srv._reload_cfg()
-            handler = dispatch.get(name)
+                return
+
+            if parsed.path == "/sse":
+                if not self._check_auth():
+                    return
+                session_id = uuid.uuid4().hex
+                q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
+                with sse_lock:
+                    sse_sessions[session_id] = q
+
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+
+                try:
+                    endpoint_msg = f"event: endpoint\ndata: /messages?sessionId={session_id}\n\n".encode("utf-8")
+                    self.wfile.write(endpoint_msg)
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            item = q.get(timeout=20)
+                            if item is None:
+                                break
+                            payload = f"event: message\ndata: {json.dumps(item, ensure_ascii=False)}\n\n".encode("utf-8")
+                            self.wfile.write(payload)
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    with sse_lock:
+                        sse_sessions.pop(session_id, None)
+                return
+
+            self._write_json(404, {"error": f"Not found: {parsed.path}"})
+
+        def do_POST(self):
+            if not self._check_auth():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(length) if length > 0 else b""
             try:
-                if handler is None:
-                    out, is_err = f"Unknown tool: {name}", True
-                else:
-                    out, is_err = handler(args)
+                body = json.loads(raw.decode("utf-8"))
             except Exception as err:
-                out, is_err = f"Error: {err}", True
-            _send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"content": [{"type": "text", "text": str(out)}], "isError": is_err},
-            })
-        else:
-            _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+                self._write_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {err}"}})
+                return
+
+            if parsed.path == "/messages":
+                qs = urllib.parse.parse_qs(parsed.query)
+                sid = (qs.get("sessionId") or [""])[0]
+                with sse_lock:
+                    q = sse_sessions.get(sid)
+                if q is None:
+                    self._write_json(404, {"error": "Unknown or expired SSE sessionId."})
+                    return
+                resp = srv.handle_jsonrpc(body) if isinstance(body, dict) else None
+                if resp is not None:
+                    q.put(resp)
+                self.send_response(202)
+                self._send_cors()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            if parsed.path in ("/", "/mcp"):
+                session_id = self.headers.get("Mcp-Session-Id") or uuid.uuid4().hex
+                if isinstance(body, list):
+                    responses = []
+                    for item in body:
+                        if isinstance(item, dict):
+                            r = srv.handle_jsonrpc(item)
+                            if r is not None:
+                                responses.append(r)
+                    if not responses:
+                        self.send_response(202)
+                        self._send_cors()
+                        self.send_header("Mcp-Session-Id", session_id)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    else:
+                        self._write_json(200, responses, {"Mcp-Session-Id": session_id})
+                    return
+
+                if isinstance(body, dict):
+                    resp = srv.handle_jsonrpc(body)
+                    if resp is None:
+                        self.send_response(202)
+                        self._send_cors()
+                        self.send_header("Mcp-Session-Id", session_id)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    else:
+                        self._write_json(200, resp, {"Mcp-Session-Id": session_id})
+                    return
+
+            self._write_json(404, {"error": f"Unsupported endpoint: {parsed.path}"})
+
+    httpd = ThreadingHTTPServer((host, port), MCPHTTPHandler)
+    sys.stderr.write(
+        f"msa-blogger-mcp v{__version__} listening on http://{host}:{port}\n"
+        f"  Streamable HTTP: http://{host}:{port}/mcp\n"
+        f"  Legacy SSE:      http://{host}:{port}/sse\n"
+        f"  Health Check:    http://{host}:{port}/health\n"
+    )
+    sys.stderr.flush()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="msa-blogger-mcp",
-        description="Model Context Protocol (MCP) stdio server for Google Blogger automation.",
+        description="Universal Model Context Protocol (MCP) server for Google Blogger automation.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.parse_args()
-    serve_stdio()
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "http", "sse"],
+        default=os.getenv("MCP_TRANSPORT", "stdio"),
+        help="Transport protocol: stdio (default), http (Streamable HTTP + SSE), or sse.",
+    )
+    parser.add_argument(
+        "--host",
+        default=os.getenv("HOST", "127.0.0.1"),
+        help="Bind host for http/sse transport (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("PORT", "8765")),
+        help="Bind port for http/sse transport (default: 8765).",
+    )
+    parser.add_argument(
+        "--api-key",
+        default="",
+        help="Optional Bearer API key for http/sse transport (or set MCP_API_KEY env var).",
+    )
+    args = parser.parse_args()
+
+    if args.transport in ("http", "sse"):
+        serve_http(args.host, args.port, api_key=args.api_key)
+    else:
+        serve_stdio()
 
 
 if __name__ == "__main__":

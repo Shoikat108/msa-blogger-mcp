@@ -1,0 +1,42 @@
+{
+  "name": "msa-blogger-mcp",
+  "version": "1.1.0",
+  "description": "Universal zero-dependency MCP server for Google Blogger publishing, scheduling, metadata-free GitHub/jsDelivr image & SVG hosting, persistent blog memory, and URL auditing (stdio, Streamable HTTP & SSE).",
+  "license": "MIT",
+  "author": "Shoikat108 <shoikatali108@gmail.com>",
+  "homepage": "https://github.com/Shoikat108/msa-blogger-mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Shoikat108/msa-blogger-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Shoikat108/msa-blogger-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "blogger",
+    "google-blogger",
+    "antigem",
+    "claude-desktop",
+    "cursor",
+    "android",
+    "ai-tools"
+  ],
+  "bin": {
+    "msa-blogger-mcp": "./bin/msa-blogger-mcp.js",
+    "msa-blogger-mcp-auth": "./bin/msa-blogger-mcp-auth.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "run.py",
+    "pyproject.toml",
+    ".env.example",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}
