@@ -1,6 +1,6 @@
 {
   "name": "msa-blogger-mcp",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Universal zero-dependency MCP server for Google Blogger publishing, scheduling, metadata-free GitHub/jsDelivr image & SVG hosting, persistent blog memory, and URL auditing (stdio, Streamable HTTP & SSE).",
   "license": "MIT",
   "author": "Shoikat108 <shoikatali108@gmail.com>",

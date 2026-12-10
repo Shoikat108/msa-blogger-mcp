@@ -1,0 +1,307 @@
+{
+  "manifest_version": 3,
+  "id": "msa-blogger-mcp",
+  "name": "MSA Blogger MCP",
+  "version": "1.2.0",
+  "description": "Zero-dependency AntiGem plugin for Google Blogger publishing, scheduling, metadata-free GitHub/jsDelivr image & SVG hosting, persistent blog memory, and social URL auditing.",
+  "icon": "icon.svg",
+  "permissions": [
+    "storage",
+    "antigemFiles"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "mcp_tools": [
+    {
+      "name": "blogger_status",
+      "description": "Inspect current plugin configuration readiness (Blog ID, OAuth token status, GitHub image repo, domains, memory size, shared count) without exposing secrets.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "blogger_configure",
+      "description": "Save Blogger & GitHub settings into private local extension storage, or import them from an existing local folder (such as ~/blogger-mcp or ~/.msa-blogger-mcp).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "import_from_dir": {
+            "type": "string",
+            "description": "Optional local folder path containing .env, token.json, BLOGGER_MEMORY.md, and/or fb_shared.json to import automatically."
+          },
+          "blog_id": {
+            "type": "string",
+            "description": "Google Blogger numeric Blog ID."
+          },
+          "github_token": {
+            "type": "string",
+            "description": "GitHub Personal Access Token with repository Contents read/write access."
+          },
+          "github_repo": {
+            "type": "string",
+            "description": "Public GitHub repo for jsDelivr image hosting (owner/repo)."
+          },
+          "github_branch": {
+            "type": "string",
+            "description": "Target GitHub branch (default: main)."
+          },
+          "blog_domains": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "List of your own blog domains (e.g. [\"yourdomain.com\", \"yourblog.blogspot.com\"])."
+          },
+          "client_id": {
+            "type": "string",
+            "description": "Google OAuth Desktop Client ID."
+          },
+          "client_secret": {
+            "type": "string",
+            "description": "Google OAuth Desktop Client Secret."
+          },
+          "refresh_token": {
+            "type": "string",
+            "description": "Google OAuth Refresh Token for Blogger API v3."
+          },
+          "token_uri": {
+            "type": "string",
+            "description": "OAuth token endpoint (default: https://oauth2.googleapis.com/token)."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "upload_image",
+      "description": "Read a local PNG/JPEG/WebP/SVG image, strip C2PA/JUMBF, XMP, EXIF, and IPTC metadata, upload it to GitHub, and return a fast jsDelivr CDN URL.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "image_path": {
+            "type": "string",
+            "description": "Local file path (~/... or /sdcard/...)."
+          },
+          "filename": {
+            "type": "string",
+            "description": "Optional target filename override."
+          }
+        },
+        "required": ["image_path"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "upload_svg_diagram",
+      "description": "Clean XML comments and <metadata> from raw SVG markup, upload it to GitHub, and return a jsDelivr CDN URL.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "svg_code": {
+            "type": "string",
+            "description": "Raw <svg>...</svg> markup."
+          },
+          "filename": {
+            "type": "string",
+            "description": "Target SVG filename (e.g. diagram.svg)."
+          }
+        },
+        "required": ["svg_code", "filename"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "read_blog_memory",
+      "description": "Read the persistent blog memory Markdown document (stored locally in extension storage).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "append_blog_memory",
+      "description": "Append a timestamped Markdown entry to persistent blog memory.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string",
+            "description": "Markdown text entry to append."
+          }
+        },
+        "required": ["entry"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "update_blog_memory",
+      "description": "Replace persistent blog memory with new Markdown content (automatically keeps a backup of the previous version).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "Complete Markdown content to store."
+          }
+        },
+        "required": ["content"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "create_blogger_post",
+      "description": "Create a new Google Blogger draft post (or immediately schedule it with publish_date_iso) and return Post ID and Edit URL.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Post title."
+          },
+          "html_content": {
+            "type": "string",
+            "description": "Complete HTML body of the post."
+          },
+          "labels": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional list of Blogger labels."
+          },
+          "publish_date_iso": {
+            "type": "string",
+            "description": "Optional RFC 3339 ISO-8601 timestamp (e.g. 2026-12-15T10:00:00+06:00) to schedule immediately."
+          }
+        },
+        "required": ["title", "html_content"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "schedule_blogger_post",
+      "description": "Schedule an existing Blogger draft post to publish at a future ISO-8601 timestamp.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "post_id": {
+            "type": "string",
+            "description": "Blogger numeric Post ID."
+          },
+          "publish_date_iso": {
+            "type": "string",
+            "description": "RFC 3339 ISO-8601 timestamp (e.g. 2026-12-15T10:00:00+06:00)."
+          }
+        },
+        "required": ["post_id", "publish_date_iso"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_recent_posts",
+      "description": "List recent LIVE, DRAFT, and SCHEDULED Blogger posts with Post ID, date, URL, and status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "max_results": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 5,
+            "description": "Maximum number of posts to return."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_unshared_fb_posts",
+      "description": "Fetch LIVE and/or SCHEDULED Blogger posts not yet recorded in the shared registry, with featured image URL and excerpt.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 50,
+            "description": "Maximum number of unshared posts to return."
+          },
+          "status_filter": {
+            "type": "string",
+            "enum": ["ALL", "LIVE", "SCHEDULED"],
+            "default": "ALL",
+            "description": "Filter by Blogger post status."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "audit_fb_blogger_urls",
+      "description": "Audit a list of social post URLs against active Blogger posts and live HTTP 404/410 checks.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "urls": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "List of URLs extracted from social posts to check."
+          }
+        },
+        "required": ["urls"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "download_image_for_fb",
+      "description": "Download a raster featured image (JPG/PNG/WebP), strip its metadata, and save it locally for social media photo posting.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "image_url": {
+            "type": "string",
+            "description": "Public http/https URL of the raster image."
+          },
+          "filename": {
+            "type": "string",
+            "description": "Optional local filename override."
+          },
+          "dest_dir": {
+            "type": "string",
+            "description": "Optional target directory (default: ~/.msa-blogger-mcp/fb_tmp)."
+          }
+        },
+        "required": ["image_url"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "mark_fb_shared",
+      "description": "Record a shared/scheduled Blogger Post ID in the local deduplication registry to prevent duplicate sharing.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "post_id": {
+            "type": "string",
+            "description": "Blogger numeric Post ID."
+          },
+          "title": {
+            "type": "string",
+            "description": "Post title."
+          },
+          "blog_url": {
+            "type": "string",
+            "description": "Canonical Blogger post URL."
+          },
+          "fb_scheduled_time": {
+            "type": "string",
+            "description": "Scheduled or published social timestamp."
+          }
+        },
+        "required": ["post_id"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

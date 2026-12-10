@@ -1,0 +1,13 @@
+{
+  "name": "MSA Blogger MCP Plugins",
+  "plugins": [
+    {
+      "path": "antigem-plugin",
+      "id": "msa-blogger-mcp",
+      "name": "MSA Blogger MCP",
+      "version": "1.2.0",
+      "description": "Google Blogger publishing, scheduling, metadata-free GitHub/jsDelivr image & SVG hosting, persistent blog memory, and social URL auditing.",
+      "icon": "icon.svg"
+    }
+  ]
+}

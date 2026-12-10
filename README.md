@@ -15,7 +15,8 @@ Works out of the box across **Android (AntiGem, Termux, mobile MCP apps)**, **De
 
 | Environment / App | Recommended Connection | Transport |
 |---|---|---|
-| **AntiGem (Android)** | `npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp` or `python3 -m msa_blogger_mcp` | `stdio` or `http` |
+| **AntiGem Plugin (Android — Native)** | **Settings → Custom AntiGem Plugins → Repositories → `Shoikat108/msa-blogger-mcp`** (or Install ZIP) | Native AntiGem Plugin (Zero Python/Node!) |
+| **AntiGem MCP (`stdio`)** | `npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp` or `python3 -m msa_blogger_mcp` | `stdio` or `http` |
 | **Termux / Android MCP Apps** | `npx`, `pip install git+...`, `python3 run.py`, or local server `http://127.0.0.1:8765/mcp` | `stdio`, `http`, `sse` |
 | **Claude Desktop (Win/macOS/Linux)** | `npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp` or `uvx` | `stdio` |
 | **Cursor / Windsurf / Cline / Zed** | `npx -y --allow-git=all github:Shoikat108/msa-blogger-mcp` or `uvx` | `stdio` |
@@ -78,7 +79,26 @@ Open the printed Google sign-in link in your browser. Once approved, `token.json
 
 ## Step 2: Plug-and-Play Configurations for Every App
 
-### 1. AntiGem (Android) — `mcp_config.json`
+### 0. Native AntiGem Plugin (Android — 1-Tap Install, Zero Python/Node Required!)
+
+This repository is an official **AntiGem Plugin Repository** (`antigem-plugins.json` + `antigem-plugin/`) with 14 native MCP tools and 2 built-in `/plu:` skills (`blogger_setup` and `blogger_automation`).
+
+**Option A — Auto-Updating Plugin Repository (Recommended):**
+1. Open AntiGem **Settings → Custom AntiGem Plugins → Repositories → Add Repository**.
+2. Enter:
+   ```text
+   Shoikat108/msa-blogger-mcp
+   ```
+3. Tap **MSA Blogger MCP → Install**.
+4. Open **MCP settings → Custom AntiGem Plugin MCP → choose MSA Blogger MCP**.
+5. In chat, type `/plu:msa-blogger-mcp:blogger_setup` (or call `blogger_configure` directly — supports one-click `import_from_dir: "~/blogger-mcp"` or manual OAuth/GitHub setup).
+
+**Option B — Direct ZIP Install:**
+1. Download `msa-blogger-mcp.zip` from [GitHub Releases](https://github.com/Shoikat108/msa-blogger-mcp/releases/latest).
+2. Open AntiGem **Settings → Custom AntiGem Plugins → Install ZIP** and pick the downloaded file.
+3. Attach it via **MCP settings → Custom AntiGem Plugin MCP → MSA Blogger MCP**.
+
+### 1. AntiGem (Android) — Standard MCP (`mcp_config.json`)
 
 **Option A (Zero-Install via `npx` — Works Immediately on AntiGem / npm 12+):**
 ```json
