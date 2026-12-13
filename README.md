@@ -1,6 +1,7 @@
 # msa-blogger-mcp
 
 [![CI](https://github.com/Shoikat108/msa-blogger-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Shoikat108/msa-blogger-mcp/actions/workflows/ci.yml)
+[![M8ven Score](https://m8ven.ai/badge/mcp/shoikat108-msa-blogger-mcp-4mvj3w?v=0f986a0b25b742fa3e085d96a45be5fd)](https://m8ven.ai/mcp/shoikat108-msa-blogger-mcp-4mvj3w?s=readme)
 [![Latest Release](https://img.shields.io/github/v/release/Shoikat108/msa-blogger-mcp?color=00A86B)](https://github.com/Shoikat108/msa-blogger-mcp/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](https://www.python.org/downloads/)
