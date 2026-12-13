@@ -243,10 +243,26 @@ docker run -d -p 127.0.0.1:8765:8765 \
 
 ---
 
+## Running Tests
+
+`msa-blogger-mcp` uses Python's built-in `unittest` and `unittest.mock` with zero third-party packages or live credentials required:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+You can also run static AST, JSON, JS, and secret checks:
+
+```bash
+python scripts/lint.py
+```
+
+---
+
 ## Security & Community
 
 - **Credentials Stay Local:** OAuth tokens are stored in `~/.config/msa-blogger-mcp/` (`0600` permissions) and excluded by `.gitignore`. See [SECURITY.md](SECURITY.md).
-- **Contributing & Tests:** Run `pytest -v` (or `python3 -m unittest discover -s tests -v`) and `python3 scripts/lint.py` with zero live credentials needed. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+- **Contributing:** Pull requests are verified automatically on Python 3.10, 3.11, and 3.12 across Ubuntu, Windows, and macOS. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

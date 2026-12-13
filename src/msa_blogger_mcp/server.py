@@ -1768,28 +1768,18 @@ class BloggerMCPServer:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
-def _ann(title: str, read_only: bool = False, destructive: bool = False, idempotent: bool = False, open_world: bool = True) -> Dict[str, Any]:
-    return {
-        "title": title,
-        "readOnlyHint": read_only,
-        "destructiveHint": destructive,
-        "idempotentHint": idempotent,
-        "openWorldHint": open_world,
-    }
-
-
 TOOLS: List[Dict[str, Any]] = [
     # --- Blog Discovery ---
     {
         "name": "list_blogs",
         "description": "Discover all Google Blogger blogs accessible by the authenticated user, returning numeric blog_id, name, URL, post/page counts, and configured aliases.",
-        "annotations": _ann("List Blogger Blogs", read_only=True, idempotent=True),
+        "annotations": {"title": "List Blogger Blogs", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "get_blog_info",
         "description": "Fetch metadata for a Blogger blog (blog_id, name, description, URL, post/page counts, locale) by configured BLOGGER_BLOG_ID, explicit blog_id/alias, or blog_url.",
-        "annotations": _ann("Get Blog Info", read_only=True, idempotent=True),
+        "annotations": {"title": "Get Blog Info", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1803,7 +1793,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_posts",
         "description": "List Blogger posts with status filtering (live, draft, scheduled, all), label filtering, pagination (page_token), and token-efficient summaries.",
-        "annotations": _ann("List Posts", read_only=True, idempotent=True),
+        "annotations": {"title": "List Posts", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1821,7 +1811,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "search_posts",
         "description": "Search Blogger posts matching a full-text query string.",
-        "annotations": _ann("Search Posts", read_only=True, idempotent=True),
+        "annotations": {"title": "Search Posts", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1838,7 +1828,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_post",
         "description": "Retrieve a single Blogger post by numeric post_id or URL path (e.g. '/2026/12/my-post.html'), including drafts and scheduled posts.",
-        "annotations": _ann("Get Post", read_only=True, idempotent=True),
+        "annotations": {"title": "Get Post", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1854,7 +1844,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "create_post",
         "description": "Create a new Blogger post safely (defaults to is_draft=true). Supports contentFormat='html'|'markdown' (auto-converts Markdown tables, code blocks, TOC heading IDs & sanitizes HTML) and dry_run=true.",
-        "annotations": _ann("Create Post", read_only=False, destructive=False, idempotent=False),
+        "annotations": {"title": "Create Post", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1877,7 +1867,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "update_post",
         "description": "Safely patch an existing Blogger post via partial PATCH so omitted fields are never wiped. Supports contentFormat='html'|'markdown' and dry_run=true.",
-        "annotations": _ann("Update Post (Partial Patch)", read_only=False, destructive=False, idempotent=True),
+        "annotations": {"title": "Update Post (Partial Patch)", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1900,7 +1890,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "publish_post",
         "description": "Publish a draft post immediately, or schedule it for a future RFC 3339 / ISO-8601 publish_date_iso. Supports dry_run=true.",
-        "annotations": _ann("Publish or Schedule Post", read_only=False, destructive=False, idempotent=True),
+        "annotations": {"title": "Publish or Schedule Post", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1916,7 +1906,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "revert_post_to_draft",
         "description": "Unpublish a LIVE or SCHEDULED post back to safe DRAFT status without deleting its content. Supports dry_run=true.",
-        "annotations": _ann("Revert Post to Draft", read_only=False, destructive=False, idempotent=True),
+        "annotations": {"title": "Revert Post to Draft", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1931,7 +1921,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "delete_post",
         "description": "Delete a Blogger post (or move to trash with use_trash=true). Requires explicit confirm=true unless dry_run=true.",
-        "annotations": _ann("Delete Post", read_only=False, destructive=True, idempotent=True),
+        "annotations": {"title": "Delete Post", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1949,7 +1939,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "preview_formatted_html",
         "description": "Convert Markdown (or sanitize raw HTML) into Blogger-safe HTML with responsive scroll tables, escaped code blocks, TOC heading IDs, and an instant SEO lint score without calling Blogger.",
-        "annotations": _ann("Preview Formatted Blogger HTML", read_only=True, idempotent=True, open_world=False),
+        "annotations": {"title": "Preview Formatted Blogger HTML", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1966,7 +1956,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "audit_post_html",
         "description": "Pre-publish SEO & Blogger formatting linter. Inspects raw HTML (or an existing post_id) for heading hierarchy (H1/skipped levels), missing img alt text, http:// or empty links, reading time/word count, meta summary length, and unscoped inline <style> theme conflicts.",
-        "annotations": _ann("Audit Post HTML & SEO", read_only=True, idempotent=True),
+        "annotations": {"title": "Audit Post HTML & SEO", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1983,7 +1973,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "upload_image_asset",
         "description": "Optional pluggable image upload bridge (since Blogger API v3 lacks native media upload). Supports Provider A: GitHub + jsDelivr CDN (IMAGE_GITHUB_REPO / IMAGE_GITHUB_TOKEN) and Provider B: ImgBB (IMGBB_API_KEY), with automatic EXIF/C2PA metadata stripping.",
-        "annotations": _ann("Upload Image Asset (GitHub CDN / ImgBB)", read_only=False, destructive=False, idempotent=False),
+        "annotations": {"title": "Upload Image Asset (GitHub CDN / ImgBB)", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2001,7 +1991,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "export_post_to_markdown",
         "description": "Export a Blogger post with YAML frontmatter (title, post_id, blog_id, status, date, url, labels) and clean Markdown body. Writes to output_dir if provided, or returns Markdown text.",
-        "annotations": _ann("Export Post to Markdown", read_only=False, destructive=False, idempotent=True),
+        "annotations": {"title": "Export Post to Markdown", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2016,7 +2006,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "backup_blog",
         "description": "Paginate safely through Blogger posts and export a structured local backup (individual Markdown or JSON files plus backup-index.json) with path-traversal protection.",
-        "annotations": _ann("Backup Blog Locally", read_only=False, destructive=False, idempotent=True),
+        "annotations": {"title": "Backup Blog Locally", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2033,7 +2023,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "bulk_manage_labels",
         "description": "Batch-add or remove labels across matching posts. Defaults strictly to dry_run=true so label changes are previewed before patching.",
-        "annotations": _ann("Bulk Manage Labels", read_only=False, destructive=False, idempotent=True),
+        "annotations": {"title": "Bulk Manage Labels", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2051,7 +2041,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "bulk_find_replace",
         "description": "Safely preview or apply find-and-replace diffs (literal or regex) across Blogger post bodies (e.g. migrating old URLs or fixing typos). Defaults strictly to dry_run=true.",
-        "annotations": _ann("Bulk Find & Replace", read_only=False, destructive=False, idempotent=True),
+        "annotations": {"title": "Bulk Find & Replace", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2072,7 +2062,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_pages",
         "description": "List static Blogger pages (e.g. About, Contact, Privacy Policy) with status filter and pagination.",
-        "annotations": _ann("List Pages", read_only=True, idempotent=True),
+        "annotations": {"title": "List Pages", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2088,7 +2078,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_page",
         "description": "Retrieve a single Blogger static page by numeric page_id.",
-        "annotations": _ann("Get Page", read_only=True, idempotent=True),
+        "annotations": {"title": "Get Page", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2103,7 +2093,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "create_page",
         "description": "Create a new Blogger static page. Defaults to is_draft=true for safety. Supports dry_run=true.",
-        "annotations": _ann("Create Page", read_only=False, destructive=False, idempotent=False),
+        "annotations": {"title": "Create Page", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2120,7 +2110,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "update_page",
         "description": "Safely patch an existing Blogger static page via partial PATCH so omitted fields are preserved. Supports dry_run=true.",
-        "annotations": _ann("Update Page", read_only=False, destructive=False, idempotent=True),
+        "annotations": {"title": "Update Page", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2139,7 +2129,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "delete_page",
         "description": "Delete a Blogger static page. Requires explicit confirm=true unless dry_run=true.",
-        "annotations": _ann("Delete Page", read_only=False, destructive=True, idempotent=True),
+        "annotations": {"title": "Delete Page", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2157,7 +2147,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_labels",
         "description": "Aggregate all labels/categories across Blogger posts with post frequency counts to maintain consistent SEO taxonomy.",
-        "annotations": _ann("List Aggregated Labels", read_only=True, idempotent=True),
+        "annotations": {"title": "List Aggregated Labels", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2170,7 +2160,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_comments",
         "description": "Read-only moderation view listing comments for a specific post_id or across the entire blog.",
-        "annotations": _ann("List Comments", read_only=True, idempotent=True),
+        "annotations": {"title": "List Comments", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2187,7 +2177,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "create_blogger_post",
         "description": "Create a new Google Blogger draft post (or immediately schedule it with publish_date_iso) and return Post ID and Edit URL.",
-        "annotations": _ann("Create Blogger Post (Draft/Schedule)", read_only=False, destructive=False, idempotent=False),
+        "annotations": {"title": "Create Blogger Post (Draft/Schedule)", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2205,7 +2195,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "schedule_blogger_post",
         "description": "Schedule an existing Blogger draft post for a specific future ISO-8601 timestamp.",
-        "annotations": _ann("Schedule Blogger Draft", read_only=False, destructive=False, idempotent=True),
+        "annotations": {"title": "Schedule Blogger Draft", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2220,7 +2210,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_recent_posts",
         "description": "List recent LIVE, DRAFT, and SCHEDULED Blogger posts as a concise bulleted summary.",
-        "annotations": _ann("List Recent Posts", read_only=True, idempotent=True),
+        "annotations": {"title": "List Recent Posts", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2234,7 +2224,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "upload_image",
         "description": "Strip C2PA/JUMBF, XMP, and EXIF metadata from a local PNG/JPEG/WebP/SVG image, upload it to GitHub, return its jsDelivr CDN URL, and optionally delete the local file.",
-        "annotations": _ann("Upload Cleaned Image to CDN", read_only=False, destructive=False, idempotent=False),
+        "annotations": {"title": "Upload Cleaned Image to CDN", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2248,7 +2238,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "upload_svg_diagram",
         "description": "Clean comments and <metadata> from raw SVG markup, upload it to GitHub, and return a fast jsDelivr CDN URL.",
-        "annotations": _ann("Upload SVG Diagram to CDN", read_only=False, destructive=False, idempotent=False),
+        "annotations": {"title": "Upload SVG Diagram to CDN", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2262,13 +2252,13 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "read_blog_memory",
         "description": "Read the persistent blog memory Markdown file (BLOGGER_MEMORY.md).",
-        "annotations": _ann("Read Blog Memory", read_only=True, idempotent=True, open_world=False),
+        "annotations": {"title": "Read Blog Memory", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "append_blog_memory",
         "description": "Append a timestamped update entry to BLOGGER_MEMORY.md.",
-        "annotations": _ann("Append Blog Memory", read_only=False, destructive=False, idempotent=False, open_world=False),
+        "annotations": {"title": "Append Blog Memory", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {"entry": {"type": "string", "minLength": 1, "description": "Markdown text entry to append."}},
@@ -2279,7 +2269,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "update_blog_memory",
         "description": "Replace BLOGGER_MEMORY.md with new content (automatically saves a .bak backup of the previous file).",
-        "annotations": _ann("Replace Blog Memory", read_only=False, destructive=False, idempotent=True, open_world=False),
+        "annotations": {"title": "Replace Blog Memory", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {"content": {"type": "string", "minLength": 1, "description": "Full Markdown content to write."}},
@@ -2290,7 +2280,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_unshared_fb_posts",
         "description": "Fetch LIVE and/or SCHEDULED Blogger posts not yet recorded in fb_shared.json, sorted chronologically with featured image URL and excerpt.",
-        "annotations": _ann("Get Unshared Social Posts", read_only=True, idempotent=True),
+        "annotations": {"title": "Get Unshared Social Posts", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2304,7 +2294,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "audit_fb_blogger_urls",
         "description": "Audit social post URLs against active Blogger posts and live HTTP 404/410 checks to distinguish active posts (KEEP_ACTIVE_BLOGGER), dead posts (DELETE_DEAD_BLOGGER_POST), and non-blog URLs (KEEP_NON_BLOGGER).",
-        "annotations": _ann("Audit Social Blogger URLs", read_only=True, idempotent=True),
+        "annotations": {"title": "Audit Social Blogger URLs", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2318,7 +2308,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "download_image_for_fb",
         "description": "Download a raster featured image (JPG/PNG/WebP), strip its metadata, and save it to the local fb_tmp directory for native social photo posting.",
-        "annotations": _ann("Download Cleaned Image for Social", read_only=False, destructive=False, idempotent=False),
+        "annotations": {"title": "Download Cleaned Image for Social", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2332,7 +2322,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "mark_fb_shared",
         "description": "Record a shared/scheduled Blogger Post ID in fb_shared.json to prevent duplicate sharing and optionally delete its temporary local image.",
-        "annotations": _ann("Mark Post Shared on Social", read_only=False, destructive=False, idempotent=True, open_world=False),
+        "annotations": {"title": "Mark Post Shared on Social", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {

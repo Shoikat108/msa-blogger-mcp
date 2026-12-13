@@ -16,7 +16,18 @@
     {
       "name": "blogger_status",
       "description": "Inspect current plugin configuration readiness (Blog ID, OAuth token status, GitHub image repo, domains, memory size, shared count) without exposing secrets.",
-      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Inspect Blogger Plugin Status",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "blogger_configure",
@@ -24,24 +35,66 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "import_from_dir": { "type": "string", "description": "Local folder path containing .env, token.json, BLOGGER_MEMORY.md, and/or fb_shared.json." },
-          "blog_id": { "type": "string" },
-          "github_token": { "type": "string" },
-          "github_repo": { "type": "string" },
-          "github_branch": { "type": "string" },
-          "blog_domains": { "type": "array", "items": { "type": "string" } },
-          "client_id": { "type": "string" },
-          "client_secret": { "type": "string" },
-          "refresh_token": { "type": "string" },
-          "token_uri": { "type": "string" }
+          "import_from_dir": {
+            "type": "string",
+            "description": "Local folder path containing .env, token.json, BLOGGER_MEMORY.md, and/or fb_shared.json."
+          },
+          "blog_id": {
+            "type": "string"
+          },
+          "github_token": {
+            "type": "string"
+          },
+          "github_repo": {
+            "type": "string"
+          },
+          "github_branch": {
+            "type": "string"
+          },
+          "blog_domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret": {
+            "type": "string"
+          },
+          "refresh_token": {
+            "type": "string"
+          },
+          "token_uri": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Configure Blogger Plugin",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
       "name": "list_blogs",
       "description": "Discover all Google Blogger blogs accessible by the authenticated user (blog_id, name, URL, post/page counts).",
-      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "List Blogger Blogs",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
     },
     {
       "name": "get_blog_info",
@@ -49,10 +102,21 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "blog_url": { "type": "string" }
+          "blog_id": {
+            "type": "string"
+          },
+          "blog_url": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Get Blog Info",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -61,15 +125,52 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "status": { "type": "string", "enum": ["all", "live", "draft", "scheduled"], "default": "all" },
-          "labels": { "type": "string" },
-          "max_results": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
-          "page_token": { "type": "string" },
-          "order_by": { "type": "string", "enum": ["published", "updated"], "default": "published" },
-          "include_body": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "all",
+              "live",
+              "draft",
+              "scheduled"
+            ],
+            "default": "all"
+          },
+          "labels": {
+            "type": "string"
+          },
+          "max_results": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 10
+          },
+          "page_token": {
+            "type": "string"
+          },
+          "order_by": {
+            "type": "string",
+            "enum": [
+              "published",
+              "updated"
+            ],
+            "default": "published"
+          },
+          "include_body": {
+            "type": "boolean",
+            "default": false
+          }
         },
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "List Posts",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -78,14 +179,42 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "query": { "type": "string" },
-          "max_results": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
-          "order_by": { "type": "string", "enum": ["published", "updated"], "default": "published" },
-          "include_body": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "max_results": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 10
+          },
+          "order_by": {
+            "type": "string",
+            "enum": [
+              "published",
+              "updated"
+            ],
+            "default": "published"
+          },
+          "include_body": {
+            "type": "boolean",
+            "default": false
+          }
         },
-        "required": ["query"],
+        "required": [
+          "query"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Search Posts",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -94,13 +223,32 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "post_id": { "type": "string" },
-          "path": { "type": "string" },
-          "include_body": { "type": "boolean", "default": true },
-          "verbose": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "post_id": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "include_body": {
+            "type": "boolean",
+            "default": true
+          },
+          "verbose": {
+            "type": "boolean",
+            "default": false
+          }
         },
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Get Post",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -109,18 +257,56 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "title": { "type": "string" },
-          "html_content": { "type": "string" },
-          "labels": { "type": "array", "items": { "type": "string" } },
-          "is_draft": { "type": "boolean", "default": true },
-          "publish_date_iso": { "type": "string" },
-          "custom_meta_data": { "type": "string" },
-          "reader_comments": { "type": "string", "enum": ["ALLOW", "DONT_ALLOW_SHOW_EXISTING", "DONT_ALLOW_HIDE_EXISTING"] },
-          "dry_run": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "html_content": {
+            "type": "string"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "is_draft": {
+            "type": "boolean",
+            "default": true
+          },
+          "publish_date_iso": {
+            "type": "string"
+          },
+          "custom_meta_data": {
+            "type": "string"
+          },
+          "reader_comments": {
+            "type": "string",
+            "enum": [
+              "ALLOW",
+              "DONT_ALLOW_SHOW_EXISTING",
+              "DONT_ALLOW_HIDE_EXISTING"
+            ]
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false
+          }
         },
-        "required": ["title", "html_content"],
+        "required": [
+          "title",
+          "html_content"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Create Post",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
       }
     },
     {
@@ -129,18 +315,54 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "post_id": { "type": "string" },
-          "title": { "type": "string" },
-          "html_content": { "type": "string" },
-          "labels": { "type": "array", "items": { "type": "string" } },
-          "published": { "type": "string" },
-          "custom_meta_data": { "type": "string" },
-          "reader_comments": { "type": "string", "enum": ["ALLOW", "DONT_ALLOW_SHOW_EXISTING", "DONT_ALLOW_HIDE_EXISTING"] },
-          "dry_run": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "post_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "html_content": {
+            "type": "string"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "published": {
+            "type": "string"
+          },
+          "custom_meta_data": {
+            "type": "string"
+          },
+          "reader_comments": {
+            "type": "string",
+            "enum": [
+              "ALLOW",
+              "DONT_ALLOW_SHOW_EXISTING",
+              "DONT_ALLOW_HIDE_EXISTING"
+            ]
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false
+          }
         },
-        "required": ["post_id"],
+        "required": [
+          "post_id"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Update Post (Partial Patch)",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -149,13 +371,31 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "post_id": { "type": "string" },
-          "publish_date_iso": { "type": "string" },
-          "dry_run": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "post_id": {
+            "type": "string"
+          },
+          "publish_date_iso": {
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false
+          }
         },
-        "required": ["post_id"],
+        "required": [
+          "post_id"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Publish or Schedule Post",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -164,12 +404,28 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "post_id": { "type": "string" },
-          "dry_run": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "post_id": {
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false
+          }
         },
-        "required": ["post_id"],
+        "required": [
+          "post_id"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Revert Post to Draft",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -178,14 +434,36 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "post_id": { "type": "string" },
-          "use_trash": { "type": "boolean", "default": false },
-          "confirm": { "type": "boolean", "default": false },
-          "dry_run": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "post_id": {
+            "type": "string"
+          },
+          "use_trash": {
+            "type": "boolean",
+            "default": false
+          },
+          "confirm": {
+            "type": "boolean",
+            "default": false
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false
+          }
         },
-        "required": ["post_id"],
+        "required": [
+          "post_id"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Delete Post",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -194,13 +472,40 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "status": { "type": "string", "enum": ["all", "live", "draft"], "default": "all" },
-          "max_results": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
-          "page_token": { "type": "string" },
-          "include_body": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "all",
+              "live",
+              "draft"
+            ],
+            "default": "all"
+          },
+          "max_results": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 20
+          },
+          "page_token": {
+            "type": "string"
+          },
+          "include_body": {
+            "type": "boolean",
+            "default": false
+          }
         },
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "List Pages",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -209,12 +514,28 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "page_id": { "type": "string" },
-          "include_body": { "type": "boolean", "default": true }
+          "blog_id": {
+            "type": "string"
+          },
+          "page_id": {
+            "type": "string"
+          },
+          "include_body": {
+            "type": "boolean",
+            "default": true
+          }
         },
-        "required": ["page_id"],
+        "required": [
+          "page_id"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Get Page",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -223,14 +544,36 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "title": { "type": "string" },
-          "html_content": { "type": "string" },
-          "is_draft": { "type": "boolean", "default": true },
-          "dry_run": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "html_content": {
+            "type": "string"
+          },
+          "is_draft": {
+            "type": "boolean",
+            "default": true
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false
+          }
         },
-        "required": ["title", "html_content"],
+        "required": [
+          "title",
+          "html_content"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Create Page",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
       }
     },
     {
@@ -239,16 +582,40 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "page_id": { "type": "string" },
-          "title": { "type": "string" },
-          "html_content": { "type": "string" },
-          "publish": { "type": "boolean" },
-          "revert": { "type": "boolean" },
-          "dry_run": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "page_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "html_content": {
+            "type": "string"
+          },
+          "publish": {
+            "type": "boolean"
+          },
+          "revert": {
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false
+          }
         },
-        "required": ["page_id"],
+        "required": [
+          "page_id"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Update Page",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -257,14 +624,36 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "page_id": { "type": "string" },
-          "use_trash": { "type": "boolean", "default": false },
-          "confirm": { "type": "boolean", "default": false },
-          "dry_run": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "page_id": {
+            "type": "string"
+          },
+          "use_trash": {
+            "type": "boolean",
+            "default": false
+          },
+          "confirm": {
+            "type": "boolean",
+            "default": false
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false
+          }
         },
-        "required": ["page_id"],
+        "required": [
+          "page_id"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Delete Page",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -273,10 +662,28 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "status": { "type": "string", "enum": ["all", "live", "draft", "scheduled"], "default": "all" }
+          "blog_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "all",
+              "live",
+              "draft",
+              "scheduled"
+            ],
+            "default": "all"
+          }
         },
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "List Aggregated Labels",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -285,13 +692,40 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "post_id": { "type": "string" },
-          "status": { "type": "string", "enum": ["live", "pending", "spam", "emptied"], "default": "live" },
-          "max_results": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
-          "page_token": { "type": "string" }
+          "blog_id": {
+            "type": "string"
+          },
+          "post_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "live",
+              "pending",
+              "spam",
+              "emptied"
+            ],
+            "default": "live"
+          },
+          "max_results": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 20
+          },
+          "page_token": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "List Comments",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -299,9 +733,25 @@
       "description": "Read a local PNG/JPEG/WebP/SVG image, strip C2PA/JUMBF, XMP, EXIF, and IPTC metadata, upload it to GitHub, and return a fast jsDelivr CDN URL.",
       "inputSchema": {
         "type": "object",
-        "properties": { "image_path": { "type": "string" }, "filename": { "type": "string" } },
-        "required": ["image_path"],
+        "properties": {
+          "image_path": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "image_path"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Upload Cleaned Image to CDN",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
       }
     },
     {
@@ -309,24 +759,65 @@
       "description": "Clean XML comments and <metadata> from raw SVG markup, upload it to GitHub, and return a jsDelivr CDN URL.",
       "inputSchema": {
         "type": "object",
-        "properties": { "svg_code": { "type": "string" }, "filename": { "type": "string" } },
-        "required": ["svg_code", "filename"],
+        "properties": {
+          "svg_code": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "svg_code",
+          "filename"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Upload SVG Diagram to CDN",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
       }
     },
     {
       "name": "read_blog_memory",
       "description": "Read persistent blog memory Markdown document.",
-      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Read Blog Memory",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "append_blog_memory",
       "description": "Append a timestamped Markdown entry to persistent blog memory.",
       "inputSchema": {
         "type": "object",
-        "properties": { "entry": { "type": "string" } },
-        "required": ["entry"],
+        "properties": {
+          "entry": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Append Blog Memory",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
       }
     },
     {
@@ -334,9 +825,22 @@
       "description": "Replace persistent blog memory with new Markdown content (keeps a backup).",
       "inputSchema": {
         "type": "object",
-        "properties": { "content": { "type": "string" } },
-        "required": ["content"],
+        "properties": {
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "content"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Replace Blog Memory",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
@@ -345,15 +849,41 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "title": { "type": "string" },
-          "html_content": { "type": "string" },
-          "labels": { "type": "array", "items": { "type": "string" } },
-          "publish_date_iso": { "type": "string" },
-          "dry_run": { "type": "boolean", "default": false }
+          "blog_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "html_content": {
+            "type": "string"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "publish_date_iso": {
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false
+          }
         },
-        "required": ["title", "html_content"],
+        "required": [
+          "title",
+          "html_content"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Create Blogger Post (Draft/Schedule)",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
       }
     },
     {
@@ -362,12 +892,28 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "post_id": { "type": "string" },
-          "publish_date_iso": { "type": "string" }
+          "blog_id": {
+            "type": "string"
+          },
+          "post_id": {
+            "type": "string"
+          },
+          "publish_date_iso": {
+            "type": "string"
+          }
         },
-        "required": ["post_id", "publish_date_iso"],
+        "required": [
+          "post_id",
+          "publish_date_iso"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Schedule Blogger Draft",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -376,10 +922,24 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "max_results": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5 }
+          "blog_id": {
+            "type": "string"
+          },
+          "max_results": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 5
+          }
         },
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "List Recent Posts",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -388,11 +948,33 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 },
-          "status_filter": { "type": "string", "enum": ["ALL", "LIVE", "SCHEDULED"], "default": "ALL" }
+          "blog_id": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 50
+          },
+          "status_filter": {
+            "type": "string",
+            "enum": [
+              "ALL",
+              "LIVE",
+              "SCHEDULED"
+            ],
+            "default": "ALL"
+          }
         },
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Get Unshared Social Posts",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -401,11 +983,27 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "blog_id": { "type": "string" },
-          "urls": { "type": "array", "items": { "type": "string" } }
+          "blog_id": {
+            "type": "string"
+          },
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         },
-        "required": ["urls"],
+        "required": [
+          "urls"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Audit Social Blogger URLs",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -413,9 +1011,28 @@
       "description": "Download a raster featured image, strip metadata, and save it locally.",
       "inputSchema": {
         "type": "object",
-        "properties": { "image_url": { "type": "string" }, "filename": { "type": "string" }, "dest_dir": { "type": "string" } },
-        "required": ["image_url"],
+        "properties": {
+          "image_url": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "dest_dir": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "image_url"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Download Cleaned Image for Social",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
@@ -424,13 +1041,30 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "post_id": { "type": "string" },
-          "title": { "type": "string" },
-          "blog_url": { "type": "string" },
-          "fb_scheduled_time": { "type": "string" }
+          "post_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "blog_url": {
+            "type": "string"
+          },
+          "fb_scheduled_time": {
+            "type": "string"
+          }
         },
-        "required": ["post_id"],
+        "required": [
+          "post_id"
+        ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Mark Post Shared on Social",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     }
   ]
