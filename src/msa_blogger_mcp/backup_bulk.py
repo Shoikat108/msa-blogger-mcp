@@ -8,7 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .content_engine import html_to_markdown
+from .content_engine import html_to_markdown, sanitize_blogger_html
+from .security import FileSecurityError, assert_no_symlink_in_path, atomic_write_no_symlink
 
 
 class PathSecurityError(ValueError):
@@ -34,17 +35,25 @@ def safe_resolve_output_dir(raw_output_dir: str, allowed_root: str = "") -> Path
         )
 
     expanded = Path(raw_output_dir.strip()).expanduser()
-    if allowed_root and allowed_root.strip():
-        base_root = Path(allowed_root.strip()).expanduser().resolve()
-        target = (base_root / expanded).resolve() if not expanded.is_absolute() else expanded.resolve()
-        try:
-            target.relative_to(base_root)
-        except ValueError as exc:
-            raise PathSecurityError(
-                f"output_dir {str(target)!r} escapes configured BLOGGER_BACKUP_ROOT {str(base_root)!r}."
-            ) from exc
-    else:
-        target = expanded.resolve()
+    try:
+        if allowed_root and allowed_root.strip():
+            base_expanded = Path(allowed_root.strip()).expanduser()
+            assert_no_symlink_in_path(base_expanded, check_target=True)
+            base_root = base_expanded.resolve()
+            candidate = (base_root / expanded) if not expanded.is_absolute() else expanded
+            assert_no_symlink_in_path(candidate, check_target=True)
+            target = candidate.resolve()
+            try:
+                target.relative_to(base_root)
+            except ValueError as exc:
+                raise PathSecurityError(
+                    f"output_dir {str(target)!r} escapes configured BLOGGER_BACKUP_ROOT {str(base_root)!r}."
+                ) from exc
+        else:
+            assert_no_symlink_in_path(expanded, check_target=True)
+            target = expanded.resolve()
+    except FileSecurityError as sec_err:
+        raise PathSecurityError(str(sec_err)) from sec_err
 
     raw_posix = expanded.as_posix().lower().rstrip("/") or "/"
     posix_str = target.as_posix().lower().rstrip("/") or "/"
@@ -150,14 +159,19 @@ def run_backup_blog(
 
     for p in collected[:max_posts]:
         fname = safe_post_filename(p, ext=ext)
-        dest = (out_dir / fname).resolve()
-        # Double-lock: guarantee dest sits inside out_dir
-        dest.relative_to(out_dir)
-
-        if fmt == "markdown":
-            dest.write_text(format_post_as_markdown_with_frontmatter(p, blog_id=blog_id), encoding="utf-8")
-        else:
-            dest.write_text(json.dumps(p, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        dest = out_dir / fname
+        # Double-lock: reject symlinks and guarantee dest sits inside out_dir
+        try:
+            assert_no_symlink_in_path(dest, check_target=True)
+            dest.resolve().relative_to(out_dir)
+            file_body = (
+                format_post_as_markdown_with_frontmatter(p, blog_id=blog_id)
+                if fmt == "markdown"
+                else json.dumps(p, indent=2, ensure_ascii=False) + "\n"
+            )
+            atomic_write_no_symlink(dest, file_body)
+        except (FileSecurityError, ValueError) as sec_err:
+            return f"Security Error: {sec_err}", True
 
         manifest_files.append({
             "post_id": str(p.get("id", "")),
@@ -179,7 +193,10 @@ def run_backup_blog(
         "files": manifest_files,
     }
     index_path = out_dir / "backup-index.json"
-    index_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        atomic_write_no_symlink(index_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+    except FileSecurityError as sec_err:
+        return f"Security Error: {sec_err}", True
 
     return json.dumps({
         "success": True,
@@ -315,7 +332,9 @@ def run_bulk_find_replace(
         if not matches:
             continue
 
-        new_content, count = compiled.subn(replace_with, content)
+        # Literal mode uses a lambda replacement so backslashes (e.g. C:\new\test\1) are never parsed as regex escapes
+        repl_arg: Any = replace_with if is_regex else (lambda _m: replace_with)
+        new_content, count = compiled.subn(repl_arg, content)
         if new_content == content:
             continue
 
@@ -324,7 +343,7 @@ def run_bulk_find_replace(
             start = max(0, m.start() - 35)
             end = min(len(content), m.end() + 35)
             before_snip = content[start:end].replace("\n", " ")
-            after_snip = compiled.sub(replace_with, before_snip, count=1)
+            after_snip = compiled.sub(repl_arg, before_snip, count=1)
             snippets.append({"before": before_snip, "after": after_snip})
 
         item: Dict[str, Any] = {
@@ -335,10 +354,11 @@ def run_bulk_find_replace(
             "sample_diffs": snippets,
         }
         if not dry_run:
+            safe_new_content = sanitize_blogger_html(new_content)
             _, p_err = api_fn(
                 "PATCH",
                 f"/blogs/{urllib.parse.quote(blog_id, safe='')}/posts/{urllib.parse.quote(pid, safe='')}",
-                {"content": new_content},
+                {"content": safe_new_content},
                 f"Bulk replace on post {pid}",
             )
             item["applied"] = p_err is None

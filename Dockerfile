@@ -34,7 +34,7 @@ VOLUME ["/data"]
 EXPOSE 8765
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python -c "import os, urllib.request; p=os.getenv('PORT','8765'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=3)" || exit 1
+  CMD python -c "import os, urllib.request; p=os.getenv('PORT','8765'); t=os.getenv('MCP_HTTP_AUTH_TOKEN') or os.getenv('MCP_API_KEY',''); req=urllib.request.Request(f'http://127.0.0.1:{p}/health', headers={'Authorization': f'Bearer {t}'}); urllib.request.urlopen(req, timeout=3)" || exit 1
 
 ENTRYPOINT ["msa-blogger-mcp"]
 CMD ["--transport", "http", "--host", "0.0.0.0", "--port", "8765"]

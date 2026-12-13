@@ -18,6 +18,7 @@ RUNTIME_STDIO_MODULES = {
     "image_bridge.py",
     "backup_bulk.py",
     "mcp_primitives.py",
+    "security.py",
     "validation.py",
 }
 JSON_FILES = [

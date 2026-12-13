@@ -14,7 +14,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 import uuid
 from collections import Counter
 from datetime import datetime
@@ -44,6 +43,7 @@ from .content_engine import (
     audit_post_html_content,
     markdown_to_blogger_html,
     sanitize_blogger_html,
+    sanitize_svg_xml,
 )
 from .image_bridge import upload_via_pluggable_bridge
 from .mcp_primitives import (
@@ -52,6 +52,20 @@ from .mcp_primitives import (
     build_resources_list,
     get_mcp_prompt,
     read_mcp_resource,
+)
+from .security import (
+    MAX_AUDIT_HTML_BYTES,
+    MAX_IMAGE_BYTES,
+    FileSecurityError,
+    SSRFError,
+    assert_no_symlink_in_path,
+    atomic_write_no_symlink,
+    constant_time_equals,
+    detect_image_format,
+    read_validated_local_image,
+    safe_delete_fb_tmp_image,
+    safe_http_fetch,
+    validate_google_token_uri,
 )
 from .validation import ValidationError, validate_tool_Input
 
@@ -160,13 +174,8 @@ def strip_image_metadata(data: bytes) -> bytes:
 
 
 def clean_svg_code(svg_text: str) -> str:
-    """Remove XML comments and <metadata> blocks from SVG markup and ensure xmlns exists."""
-    svg_text = svg_text.strip()
-    svg_text = re.sub(r"<!--.*?-->", "", svg_text, flags=re.DOTALL)
-    svg_text = re.sub(r"<metadata\b[^>]*>.*?</metadata>", "", svg_text, flags=re.DOTALL | re.IGNORECASE)
-    if 'xmlns="http://www.w3.org/2000/svg"' not in svg_text and "xmlns='http://www.w3.org/2000/svg'" not in svg_text:
-        svg_text = re.sub(r"<svg\b", '<svg xmlns="http://www.w3.org/2000/svg"', svg_text, count=1, flags=re.IGNORECASE)
-    return svg_text.strip()
+    """Strictly allowlist-sanitize standalone SVG XML (strips comments, metadata, scripts, animate, foreignObject, on* handlers)."""
+    return sanitize_svg_xml(svg_text)
 
 
 def extract_post_media_and_summary(html_content: str, max_chars: int = 600) -> Tuple[str, bool, str]:
@@ -208,7 +217,7 @@ def _resolve_content_format(args: Dict[str, Any], default: str = "html") -> str:
 def _prepare_html_body(raw_body: str, content_format: str) -> str:
     if content_format == "markdown":
         return markdown_to_blogger_html(raw_body, sanitize=True)
-    return raw_body
+    return sanitize_blogger_html(raw_body)
 
 
 def _compact_post(p: Dict[str, Any], include_body: bool = False, verbose: bool = False, blog_id: str = "") -> Dict[str, Any]:
@@ -428,6 +437,9 @@ class BloggerMCPServer:
                     raise RuntimeError(
                         "OAuth refresh token is missing or incomplete. Fix: Run `msa-blogger-mcp auth` to re-authorize."
                     )
+                safe_token_uri = validate_google_token_uri(
+                    str(tok.get("token_uri", "https://oauth2.googleapis.com/token"))
+                )
                 body = urllib.parse.urlencode({
                     "client_id": tok["client_id"],
                     "client_secret": tok["client_secret"],
@@ -436,12 +448,14 @@ class BloggerMCPServer:
                 }).encode("utf-8")
                 status, text, _ = http_request_with_retry(
                     method="POST",
-                    url=tok.get("token_uri", "https://oauth2.googleapis.com/token"),
+                    url=safe_token_uri,
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                     data=body,
                     max_retries=self.max_retries,
                     base_delay=self.base_delay,
                     sleep_fn=self.sleep_fn,
+                    idempotent=False,
+                    allow_redirects=False,
                 )
                 if status != 200:
                     raise RuntimeError(format_google_api_error(status, text, context="OAuth token refresh"))
@@ -900,6 +914,7 @@ class BloggerMCPServer:
         return json.dumps(report, indent=2, ensure_ascii=False), False
 
     def tool_upload_image_asset(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        wants_delete = bool(args.get("delete_local")) or bool(args.get("delete_after_upload"))
         return upload_via_pluggable_bridge(
             cfg=self.cfg,
             strip_image_fn=strip_image_metadata,
@@ -909,7 +924,8 @@ class BloggerMCPServer:
             filename=str(args.get("filename", "")),
             provider=str(args.get("provider", "auto")),
             alt_text=str(args.get("alt_text", "")),
-            delete_after_upload=bool(args.get("delete_after_upload", False)),
+            delete_after_upload=wants_delete,
+            confirm_delete=bool(args.get("confirm_delete", False)),
             max_retries=self.max_retries,
             base_delay=self.base_delay,
             sleep_fn=self.sleep_fn,
@@ -941,9 +957,13 @@ class BloggerMCPServer:
 
         out_dir.mkdir(parents=True, exist_ok=True)
         fname = safe_post_filename(post, ext=".md")
-        dest = (out_dir / fname).resolve()
-        dest.relative_to(out_dir)
-        dest.write_text(md_doc, encoding="utf-8")
+        dest = out_dir / fname
+        try:
+            assert_no_symlink_in_path(dest, check_target=True)
+            dest.resolve().relative_to(out_dir)
+            atomic_write_no_symlink(dest, md_doc)
+        except (FileSecurityError, ValueError) as sec_err:
+            return f"Security Error: {sec_err}", True
 
         return json.dumps({
             "exported": True,
@@ -1011,7 +1031,7 @@ class BloggerMCPServer:
             return b_err, True
 
         title = str(args["title"])
-        html_content = str(args["html_content"])
+        html_content = sanitize_blogger_html(str(args["html_content"]))
         labels = args.get("labels")
         publish_date_iso = str(args.get("publish_date_iso", "")).strip()
         dry_run = bool(args.get("dry_run", False))
@@ -1161,7 +1181,7 @@ class BloggerMCPServer:
         if b_err:
             return b_err, True
         title = str(args["title"])
-        html_content = str(args["html_content"])
+        html_content = sanitize_blogger_html(str(args["html_content"]))
         is_draft = bool(args.get("is_draft", True))
         dry_run = bool(args.get("dry_run", False))
 
@@ -1195,7 +1215,7 @@ class BloggerMCPServer:
         if "title" in args:
             patch_body["title"] = args["title"]
         if "html_content" in args:
-            patch_body["content"] = args["html_content"]
+            patch_body["content"] = sanitize_blogger_html(str(args["html_content"]))
         publish_flag = args.get("publish")
         revert_flag = args.get("revert")
 
@@ -1373,6 +1393,8 @@ class BloggerMCPServer:
             max_retries=self.max_retries,
             base_delay=self.base_delay,
             sleep_fn=self.sleep_fn,
+            idempotent=False,
+            allow_redirects=False,
         )
         if status in (200, 201):
             cdn_url = f"https://cdn.jsdelivr.net/gh/{gh_repo}@{gh_branch}/{remote_path}"
@@ -1381,16 +1403,25 @@ class BloggerMCPServer:
 
     def tool_upload_image(self, args: Dict[str, Any]) -> Tuple[str, bool]:
         image_path = str(args["image_path"]).strip()
-        delete_after = bool(args.get("delete_after_upload", True))
-        src_path = Path(image_path).expanduser()
-        if not image_path or not src_path.is_file():
+        wants_delete = bool(args.get("delete_local")) or bool(args.get("delete_after_upload"))
+        confirm_delete = bool(args.get("confirm_delete", False))
+
+        try:
+            src_path, raw_bytes, detected_fmt = read_validated_local_image(image_path, max_bytes=MAX_IMAGE_BYTES)
+        except FileNotFoundError:
             return f"Error: Image file not found: {image_path}", True
+        except FileSecurityError as sec_err:
+            return f"Security Error: {sec_err}", True
 
-        safe_name = re.sub(r"[^a-zA-Z0-9._-]", "-", src_path.name)
-        raw_bytes = src_path.read_bytes()
+        ext_map = {"png": ".png", "jpeg": ".jpg", "webp": ".webp", "gif": ".gif", "svg": ".svg"}
+        safe_stem = re.sub(r"[^a-zA-Z0-9._-]", "-", src_path.stem) or "image"
+        safe_name = f"{safe_stem}{ext_map[detected_fmt]}"
 
-        if safe_name.lower().endswith(".svg"):
-            clean_bytes = clean_svg_code(raw_bytes.decode("utf-8", errors="ignore")).encode("utf-8")
+        if detected_fmt == "svg":
+            try:
+                clean_bytes = clean_svg_code(raw_bytes.decode("utf-8")).encode("utf-8")
+            except Exception as svg_err:
+                return f"Security Error: SVG validation/sanitization failed: {svg_err}", True
         else:
             clean_bytes = strip_image_metadata(raw_bytes)
 
@@ -1399,12 +1430,16 @@ class BloggerMCPServer:
             return cdn_url, True
 
         deleted_note = ""
-        if delete_after:
-            try:
-                src_path.unlink()
-                deleted_note = "\n[Local image auto-deleted after upload]"
-            except OSError as err:
-                deleted_note = f"\n[Warning: uploaded successfully, could not delete local file: {err}]"
+        if wants_delete:
+            if not confirm_delete:
+                deleted_note = "\n[Local image preserved: set confirm_delete=true alongside delete_local=true to delete local files]"
+            else:
+                try:
+                    if not src_path.is_symlink() and src_path.is_file():
+                        src_path.unlink()
+                        deleted_note = "\n[Local image deleted after upload]"
+                except OSError as err:
+                    deleted_note = f"\n[Warning: uploaded successfully, could not delete local file: {err}]"
 
         return f"{cdn_url}{deleted_note}", False
 
@@ -1415,7 +1450,10 @@ class BloggerMCPServer:
         if "<svg" not in svg_code.lower():
             return "Error: Valid <svg>...</svg> markup is required.", True
 
-        cleaned_svg = clean_svg_code(svg_code)
+        try:
+            cleaned_svg = clean_svg_code(svg_code)
+        except Exception as svg_err:
+            return f"Security Error: Invalid or unsafe SVG markup: {svg_err}", True
         safe_name = re.sub(r"[^a-zA-Z0-9._-]", "-", Path(filename).name)
         if not safe_name.lower().endswith(".svg"):
             safe_name += ".svg"
@@ -1572,15 +1610,13 @@ class BloggerMCPServer:
                 continue
 
             try:
-                http_status, body, _ = http_request_with_retry(
-                    "GET",
+                http_status, body_bytes, _, _ = safe_http_fetch(
                     clean_u,
                     headers={"User-Agent": f"msa-blogger-mcp/{__version__}"},
                     timeout=15,
-                    max_retries=1,
-                    base_delay=self.base_delay,
-                    sleep_fn=self.sleep_fn,
+                    max_bytes=MAX_AUDIT_HTML_BYTES,
                 )
+                body = body_bytes.decode("utf-8", errors="ignore")
                 is_dead = (
                     http_status in (404, 410)
                     or "Sorry, the page you were looking for in this blog does not exist" in body
@@ -1601,6 +1637,12 @@ class BloggerMCPServer:
                         "action": "REVIEW_MANUALLY",
                         "reason": "Not listed in active Blogger posts, but URL did not return 404; review before deleting.",
                     })
+            except SSRFError as sec_err:
+                results.append({
+                    "input_url": raw_u,
+                    "action": "REVIEW_MANUALLY",
+                    "reason": f"SSRF protection blocked URL fetch ({sec_err}); do not delete automatically.",
+                })
             except Exception as exc:
                 results.append({
                     "input_url": raw_u,
@@ -1625,18 +1667,33 @@ class BloggerMCPServer:
             return "Error: A valid http/https 'image_url' is required.", True
 
         fb_tmp_dir: Path = self.cfg["fb_tmp_dir"]
-        fb_tmp_dir.mkdir(parents=True, exist_ok=True)
         try:
-            req = urllib.request.Request(image_url, headers={"User-Agent": f"msa-blogger-mcp/{__version__}"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw_bytes = resp.read()
-                ctype = resp.headers.get("Content-Type", "").lower()
+            assert_no_symlink_in_path(fb_tmp_dir, check_target=True)
+            fb_tmp_dir.mkdir(parents=True, exist_ok=True)
+        except FileSecurityError as sec_err:
+            return f"Security Error: {sec_err}", True
+
+        try:
+            status, raw_bytes, resp_headers, final_url = safe_http_fetch(
+                image_url,
+                headers={"User-Agent": f"msa-blogger-mcp/{__version__}"},
+                timeout=20,
+                max_bytes=MAX_IMAGE_BYTES,
+            )
+        except SSRFError as sec_err:
+            return f"Security Error (SSRF blocked): {sec_err}", True
         except Exception as err:
             return f"Image download failed: {err}", True
 
+        if status != 200:
+            return f"Image download failed: HTTP {status}", True
+
+        ctype = resp_headers.get("content-type", "").lower()
+        detected_fmt = detect_image_format(raw_bytes)
         if (
-            "svg" in ctype
-            or image_url.split("?", 1)[0].lower().endswith(".svg")
+            detected_fmt == "svg"
+            or "svg" in ctype
+            or final_url.split("?", 1)[0].lower().endswith(".svg")
             or raw_bytes.lstrip().startswith(b"<svg")
         ):
             return (
@@ -1644,23 +1701,41 @@ class BloggerMCPServer:
                 "Convert the SVG to JPG/PNG or provide a raster image URL."
             ), True
 
+        if detected_fmt not in ("png", "jpeg", "webp", "gif"):
+            return (
+                "Security Error: Downloaded file is not a valid raster image (magic bytes must match PNG, JPEG, WebP, or GIF)."
+            ), True
+
+        ext_map = {"png": ".png", "jpeg": ".jpg", "webp": ".webp", "gif": ".gif"}
         if not filename:
-            url_base = Path(urllib.parse.urlparse(image_url).path).name or "fb_cover.jpg"
+            url_base = Path(urllib.parse.urlparse(final_url).path).name or f"fb_cover{ext_map[detected_fmt]}"
             filename = url_base
-        safe_name = re.sub(r"[^a-zA-Z0-9._-]", "-", Path(filename).name)
-        if not re.search(r"\.(jpg|jpeg|png|webp)$", safe_name, re.IGNORECASE):
-            ext = ".png" if "png" in ctype else (".webp" if "webp" in ctype else ".jpg")
-            safe_name += ext
+        safe_stem = re.sub(r"[^a-zA-Z0-9._-]", "-", Path(filename).stem) or "fb_cover"
+        safe_name = f"{safe_stem}{ext_map[detected_fmt]}"
 
         clean_bytes = strip_image_metadata(raw_bytes)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         local_path = fb_tmp_dir / f"{timestamp}_{safe_name}"
-        local_path.write_bytes(clean_bytes)
+        try:
+            assert_no_symlink_in_path(local_path, check_target=True)
+            local_path.write_bytes(clean_bytes)
+        except FileSecurityError as sec_err:
+            return f"Security Error: {sec_err}", True
 
         return str(local_path), False
 
     def tool_mark_fb_shared(self, args: Dict[str, Any]) -> Tuple[str, bool]:
         post_id = str(args["post_id"]).strip()
+        cleanup_path = str(args.get("cleanup_image_path", "")).strip()
+        cleanup_note = ""
+
+        # Validate cleanup path strictly before modifying state or deleting
+        if cleanup_path:
+            try:
+                _, cleanup_note = safe_delete_fb_tmp_image(cleanup_path, self.cfg["fb_tmp_dir"])
+            except FileSecurityError as sec_err:
+                return f"Security Error: {sec_err}", True
+
         shared = self._load_fb_shared()
         shared[post_id] = {
             "title": str(args.get("title", "")),
@@ -1669,18 +1744,6 @@ class BloggerMCPServer:
             "marked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
         self._save_fb_shared(shared)
-
-        cleanup_note = ""
-        cleanup_path = str(args.get("cleanup_image_path", "")).strip()
-        if cleanup_path:
-            cp = Path(cleanup_path).expanduser()
-            if cp.is_file():
-                try:
-                    cp.unlink()
-                    cleanup_note = " Temporary local image deleted."
-                except OSError as err:
-                    cleanup_note = f" (Warning: could not delete temp image: {err})"
-
         return f"Post ID {post_id} recorded as shared (total shared: {len(shared)}).{cleanup_note}", False
 
     # -------------------------------------------------------------------------
@@ -1982,7 +2045,9 @@ TOOLS: List[Dict[str, Any]] = [
                 "filename": {"type": "string", "description": "Optional target filename (e.g. 'architecture-diagram.png')."},
                 "provider": {"type": "string", "enum": ["auto", "github", "imgbb"], "default": "auto", "description": "Upload backend ('auto', 'github', or 'imgbb')."},
                 "alt_text": {"type": "string", "description": "Optional alt text for the returned ready-to-paste <img> HTML snippet."},
-                "delete_after_upload": {"type": "boolean", "default": False, "description": "Delete local source file after successful upload (default: false)."},
+                "delete_local": {"type": "boolean", "default": False, "description": "Delete local source file after upload (default: false; requires confirm_delete=true)."},
+                "delete_after_upload": {"type": "boolean", "default": False, "description": "Alias for delete_local (default: false; requires confirm_delete=true)."},
+                "confirm_delete": {"type": "boolean", "default": False, "description": "Explicit confirmation required before deleting the local source file."},
             },
             "additionalProperties": False,
         },
@@ -2223,13 +2288,15 @@ TOOLS: List[Dict[str, Any]] = [
     # --- CDN Media, Persistent Memory & Social Audit ---
     {
         "name": "upload_image",
-        "description": "Strip C2PA/JUMBF, XMP, and EXIF metadata from a local PNG/JPEG/WebP/SVG image, upload it to GitHub, return its jsDelivr CDN URL, and optionally delete the local file.",
+        "description": "Validate magic bytes (PNG/JPEG/WebP/GIF) or strict SVG XML, strip metadata, upload to GitHub/jsDelivr CDN, and preserve the local file by default (deletion requires delete_local=true and confirm_delete=true).",
         "annotations": {"title": "Upload Cleaned Image to CDN", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "image_path": {"type": "string", "minLength": 1, "description": "Absolute or relative path to the local image file."},
-                "delete_after_upload": {"type": "boolean", "default": True, "description": "Delete the local source image after a successful upload."},
+                "image_path": {"type": "string", "minLength": 1, "description": "Absolute or relative path to the local image file (symlinks rejected, max 10 MB)."},
+                "delete_local": {"type": "boolean", "default": False, "description": "Delete the local source image after upload (default: false; requires confirm_delete=true)."},
+                "delete_after_upload": {"type": "boolean", "default": False, "description": "Backward-compatible alias for delete_local (default: false; requires confirm_delete=true)."},
+                "confirm_delete": {"type": "boolean", "default": False, "description": "Explicit confirmation required before deleting the local source image."},
             },
             "required": ["image_path"],
             "additionalProperties": False,
@@ -2360,13 +2427,30 @@ def serve_stdio() -> None:
             _send_stdio(resp)
 
 
-def serve_http(host: str, port: int, api_key: str = "") -> None:
-    """Serve MCP over Streamable HTTP (POST /mcp) and Legacy SSE (GET /sse + POST /messages) simultaneously."""
+def serve_http(host: str, port: int, api_key: str = "", cors_origins: Optional[Tuple[str, ...]] = None) -> None:
+    """
+    Serve MCP over Streamable HTTP (POST /mcp) and Legacy SSE (GET /sse + POST /messages):
+    - Fails closed at startup if MCP_HTTP_AUTH_TOKEN / --api-key is empty.
+    - Authenticates EVERY route (GET, POST, DELETE) using constant-time comparison (hmac.compare_digest).
+    - Denies cross-origin CORS by default (never emits wildcard '*'); only allows exact origins in MCP_CORS_ORIGINS.
+    """
     srv = BloggerMCPServer()
     required_key = (
         api_key.strip()
         or str(srv.cfg.get("mcp_http_auth_token", "")).strip()
         or str(srv.cfg.get("mcp_api_key", "")).strip()
+    )
+    if not required_key:
+        log_stderr(
+            "FATAL: Refusing to start HTTP/SSE transport without authentication token. "
+            "Set MCP_HTTP_AUTH_TOKEN (or pass --api-key <token>) and retry."
+        )
+        sys.exit(1)
+
+    allowed_origins: Tuple[str, ...] = (
+        cors_origins
+        if cors_origins is not None
+        else tuple(srv.cfg.get("mcp_cors_origins") or ())
     )
     sse_sessions: Dict[str, "queue.Queue[Optional[Dict[str, Any]]]"] = {}
     sse_lock = threading.Lock()
@@ -2377,18 +2461,30 @@ def serve_http(host: str, port: int, api_key: str = "") -> None:
         def log_message(self, fmt, *args):
             log_stderr(f"{self.address_string()} - {fmt % args}")
 
+        def _matched_cors_origin(self) -> Optional[str]:
+            if not allowed_origins:
+                return None
+            origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+            if origin and origin in allowed_origins:
+                return origin
+            return None
+
         def _send_cors(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, Mcp-Session-Id")
-            self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+            matched = self._matched_cors_origin()
+            if matched:
+                self.send_header("Access-Control-Allow-Origin", matched)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, Mcp-Session-Id")
+                self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
 
         def _check_auth(self) -> bool:
-            if not required_key:
-                return True
-            auth = self.headers.get("Authorization", "")
-            xkey = self.headers.get("X-API-Key", "")
-            if auth == f"Bearer {required_key}" or xkey == required_key:
+            auth = (self.headers.get("Authorization") or "").strip()
+            xkey = (self.headers.get("X-API-Key") or "").strip()
+            bearer_token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            if (bearer_token and constant_time_equals(bearer_token, required_key)) or (
+                xkey and constant_time_equals(xkey, required_key)
+            ):
                 return True
             self._write_json(401, {"error": "Unauthorized. Provide Authorization: Bearer <MCP_HTTP_AUTH_TOKEN>."})
             return False
@@ -2406,18 +2502,32 @@ def serve_http(host: str, port: int, api_key: str = "") -> None:
             self.wfile.write(body)
 
         def do_OPTIONS(self):
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and not self._matched_cors_origin():
+                self._write_json(403, {"error": "CORS origin not permitted."})
+                return
             self.send_response(204)
             self._send_cors()
             self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_DELETE(self):
+            if not self._check_auth():
+                return
+            sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+            if sid:
+                with sse_lock:
+                    q = sse_sessions.pop(sid, None)
+                if q is not None:
+                    q.put(None)
             self.send_response(204)
             self._send_cors()
             self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_GET(self):
+            if not self._check_auth():
+                return
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path in ("/", "/health"):
                 self._write_json(200, {
@@ -2437,8 +2547,6 @@ def serve_http(host: str, port: int, api_key: str = "") -> None:
                 return
 
             if parsed.path == "/sse":
-                if not self._check_auth():
-                    return
                 session_id = uuid.uuid4().hex
                 q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
                 with sse_lock:

@@ -969,9 +969,11 @@ class TestMediaSanitizationStdioAndStreamableHTTP(unittest.TestCase):
             try:
                 base_url = f"http://127.0.0.1:{port}"
                 health_data = None
+                auth_headers = {"Authorization": "Bearer local-test-secret-token"}
                 for _ in range(40):
                     try:
-                        with urllib.request.urlopen(f"{base_url}/health", timeout=2) as resp:
+                        h_req = urllib.request.Request(f"{base_url}/health", headers=auth_headers)
+                        with urllib.request.urlopen(h_req, timeout=2) as resp:
                             health_data = json.loads(resp.read().decode("utf-8"))
                             break
                     except Exception:
@@ -982,6 +984,12 @@ class TestMediaSanitizationStdioAndStreamableHTTP(unittest.TestCase):
                 self.assertEqual(health_data["version"], __version__)
                 self.assertEqual(health_data["tools"], 36)
                 self.assertEqual(health_data["prompts"], 3)
+
+                # Unauthenticated GET /health must return 401
+                with self.assertRaises(urllib.error.HTTPError) as ctx_h401:
+                    urllib.request.urlopen(f"{base_url}/health", timeout=5)
+                self.assertEqual(ctx_h401.exception.code, 401)
+                ctx_h401.exception.close()
 
                 # Unauthenticated POST /mcp must return 401
                 unauth_req = urllib.request.Request(

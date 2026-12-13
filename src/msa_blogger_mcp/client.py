@@ -8,7 +8,10 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from .security import open_no_redirect
+
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+SAFE_RETRY_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
 def log_stderr(message: str) -> None:
@@ -119,15 +122,24 @@ def http_request_with_retry(
     max_retries: int = 3,
     base_delay: float = 0.6,
     sleep_fn: Callable[[float], None] = time.sleep,
+    idempotent: Optional[bool] = None,
+    allow_redirects: bool = False,
 ) -> Tuple[int, str, Dict[str, str]]:
-    """Execute an HTTP request with exponential backoff for HTTP 429 and 5xx / transient network errors."""
+    """
+    Execute an HTTP request with exponential backoff for transient errors ONLY on safe/idempotent methods.
+    Non-idempotent write operations (e.g. POST creation) are never automatically retried to prevent duplicate writes.
+    Redirects are disabled by default on credential/API requests.
+    """
+    can_retry = (method.upper() in SAFE_RETRY_METHODS) or (idempotent is True)
+    effective_retries = max(0, max_retries) if can_retry else 0
     attempt = 0
     last_exc: Optional[Exception] = None
 
-    while attempt <= max_retries:
+    while attempt <= effective_retries:
         req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ctx_mgr = urllib.request.urlopen(req, timeout=timeout) if allow_redirects else open_no_redirect(req, timeout=timeout)
+            with ctx_mgr as resp:
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 body_text = resp.read().decode("utf-8", errors="ignore")
                 return resp.status, body_text, resp_headers
@@ -135,31 +147,31 @@ def http_request_with_retry(
             status = err.code
             resp_headers = {k.lower(): v for k, v in (err.headers.items() if err.headers else [])}
             body_text = err.read().decode("utf-8", errors="ignore")
-            if status in RETRYABLE_STATUS_CODES and attempt < max_retries:
+            if status in RETRYABLE_STATUS_CODES and attempt < effective_retries:
                 retry_after = resp_headers.get("retry-after", "")
                 if retry_after.isdigit():
                     delay = min(float(retry_after), 15.0)
                 else:
                     delay = base_delay * (2 ** attempt) + random.uniform(0.0, 0.15)
-                log_stderr(f"Transient HTTP {status} on {method} {url.split('?', 1)[0]}; retrying in {delay:.2f}s (attempt {attempt + 1}/{max_retries})")
+                log_stderr(f"Transient HTTP {status} on {method} {url.split('?', 1)[0]}; retrying in {delay:.2f}s (attempt {attempt + 1}/{effective_retries})")
                 sleep_fn(delay)
                 attempt += 1
                 continue
             return status, body_text, resp_headers
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_exc = exc
-            if attempt < max_retries:
+            if attempt < effective_retries:
                 delay = base_delay * (2 ** attempt) + random.uniform(0.0, 0.15)
-                log_stderr(f"Transient network error ({exc}) on {method}; retrying in {delay:.2f}s (attempt {attempt + 1}/{max_retries})")
+                log_stderr(f"Transient network error ({exc}) on {method}; retrying in {delay:.2f}s (attempt {attempt + 1}/{effective_retries})")
                 sleep_fn(delay)
                 attempt += 1
                 continue
             raise RuntimeError(
-                f"Network connection to API failed after {max_retries + 1} attempts: {exc}. "
+                f"Network connection to API failed after {attempt + 1} attempt(s): {exc}. "
                 "Check your internet connection and retry."
             ) from last_exc
 
-    raise RuntimeError(f"Request failed after {max_retries + 1} attempts: {last_exc}")
+    raise RuntimeError(f"Request failed after {effective_retries + 1} attempt(s): {last_exc}")
 
 
 def blogger_api_json(
@@ -172,10 +184,11 @@ def blogger_api_json(
     max_retries: int = 3,
     base_delay: float = 0.6,
     sleep_fn: Callable[[float], None] = time.sleep,
+    idempotent: Optional[bool] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """
-    Call Blogger API v3 with automatic 401 token refresh recovery, 429/5xx backoff,
-    and actionable error formatting. Returns (parsed_json_or_empty_dict, error_string_or_None).
+    Call Blogger API v3 with automatic 401 token refresh recovery, safe-method 429/5xx backoff,
+    disabled redirects, and actionable error formatting.
     """
     token = get_token_fn(False)
     raw_data = None
@@ -198,6 +211,8 @@ def blogger_api_json(
             max_retries=max_retries,
             base_delay=base_delay,
             sleep_fn=sleep_fn,
+            idempotent=idempotent,
+            allow_redirects=False,
         )
 
         if status == 401 and not refreshed_once:

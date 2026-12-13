@@ -3,20 +3,78 @@
 import html
 import math
 import re
+import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 VOID_TAGS = {
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
 }
 
-FORBIDDEN_TAGS = {
-    "script", "object", "embed", "applet", "form", "input", "button",
+# Tags whose entire subtree (including inner text/code) must be dropped completely
+DROP_CONTENT_TAGS = {
+    "script", "iframe", "object", "embed", "applet", "form", "input", "button",
     "textarea", "select", "option", "meta", "base", "link", "frame", "frameset",
+    "noscript", "template", "noembed", "noframes", "foreignobject",
+    "animate", "animatetransform", "animatemotion", "set", "handler", "listener", "metadata",
 }
 
-UNSAFE_URI_SCHEMES = ("javascript:", "vbscript:", "data:text/html")
+ALLOWED_HTML_TAGS = {
+    "a", "abbr", "article", "aside", "b", "blockquote", "br", "caption", "cite",
+    "code", "col", "colgroup", "dd", "del", "details", "dfn", "div", "dl", "dt",
+    "em", "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
+    "header", "hr", "i", "img", "ins", "kbd", "li", "main", "mark", "nav", "ol",
+    "p", "pre", "q", "s", "samp", "section", "small", "span", "strong", "style",
+    "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th", "thead",
+    "time", "tr", "u", "ul", "var", "wbr",
+}
+
+ALLOWED_SVG_TAGS = {
+    "svg", "g", "defs", "lineargradient", "radialgradient", "stop", "rect",
+    "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "tspan",
+    "title", "desc", "clippath", "mask", "pattern", "marker", "symbol", "use",
+}
+
+ALLOWED_ALL_TAGS = ALLOWED_HTML_TAGS | ALLOWED_SVG_TAGS
+
+GLOBAL_ALLOWED_ATTRS = {
+    "id", "class", "title", "lang", "dir", "style", "role",
+    "aria-label", "aria-labelledby", "aria-describedby", "aria-hidden", "tabindex",
+}
+
+TAG_ALLOWED_ATTRS: Dict[str, Set[str]] = {
+    "a": {"href", "target", "rel"},
+    "img": {"src", "alt", "width", "height", "loading", "decoding", "srcset", "sizes"},
+    "table": {"border", "cellpadding", "cellspacing", "width", "align"},
+    "td": {"colspan", "rowspan", "scope", "headers", "align", "valign", "width"},
+    "th": {"colspan", "rowspan", "scope", "headers", "align", "valign", "width"},
+    "col": {"span", "width"},
+    "colgroup": {"span", "width"},
+    "ol": {"start", "type", "reversed"},
+    "details": {"open"},
+    "time": {"datetime"},
+    "blockquote": {"cite"},
+    "q": {"cite"},
+}
+
+SVG_ALLOWED_ATTRS = {
+    "id", "class", "xmlns", "viewbox", "width", "height", "x", "y", "x1", "y1",
+    "x2", "y2", "cx", "cy", "r", "rx", "ry", "dx", "dy", "d", "points",
+    "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-linecap",
+    "stroke-linejoin", "stroke-dasharray", "stroke-dashoffset", "stroke-opacity",
+    "opacity", "transform", "font-family", "font-size", "font-weight", "font-style",
+    "text-anchor", "dominant-baseline", "letter-spacing", "offset", "stop-color",
+    "stop-opacity", "gradientunits", "gradienttransform", "clip-path", "mask",
+    "marker-start", "marker-mid", "marker-end", "preserveaspectratio",
+    "role", "aria-label", "aria-hidden", "style", "href", "xlink:href",
+}
+
+_SAFE_RASTER_DATA_RE = re.compile(r"^data:image/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
+_UNSAFE_CSS_RE = re.compile(
+    r"(?:expression\s*\(|javascript\s*:|vbscript\s*:|@import\b|behavior\s*:|-moz-binding\s*:|url\s*\(\s*['\"]?\s*(?:javascript|vbscript|data\s*:\s*(?:text/html|image/svg)))",
+    re.IGNORECASE,
+)
 
 GLOBAL_THEME_CLASH_SELECTORS = {
     "html", "body", "*", "p", "li", "ul", "ol", "a", "img", "table",
@@ -35,17 +93,45 @@ def slugify_heading(text: str, seen: Dict[str, int]) -> str:
     return slug if count == 0 else f"{slug}-{count + 1}"
 
 
-def _is_safe_url(url: str, allow_data_image: bool = False) -> bool:
-    cleaned = re.sub(r"[\s\x00-\x1f]+", "", (url or "")).lower()
-    if allow_data_image and cleaned.startswith("data:image/"):
-        return True
-    if cleaned.startswith("data:"):
+def _is_safe_url(url: str, allow_data_image: bool = False, fragment_only: bool = False) -> bool:
+    raw = (url or "").strip()
+    if not raw:
         return False
-    return not any(cleaned.startswith(scheme) for scheme in UNSAFE_URI_SCHEMES)
+    # Decode control characters / entities that attackers use to obfuscate schemes like java&#x09;script:
+    decoded = html.unescape(raw)
+    cleaned = re.sub(r"[\s\x00-\x1f]+", "", decoded).lower()
+    if not cleaned:
+        return False
+    if fragment_only:
+        return cleaned.startswith("#") and len(cleaned) > 1
+    if allow_data_image and _SAFE_RASTER_DATA_RE.match(decoded.strip()):
+        return True
+    if cleaned.startswith(("https://", "http://", "mailto:", "#", "/")):
+        # Reject protocol-relative //evil.com if desired? Keep /path only (not //)
+        if cleaned.startswith("//"):
+            return False
+        return True
+    return False
+
+
+def _sanitize_css_text(css_text: str) -> str:
+    """Remove dangerous CSS constructs (@import, expression(), javascript:, vbscript:, unsafe url()) from <style>."""
+    out = re.sub(r"@import\b[^;]*;?", "", css_text or "", flags=re.IGNORECASE)
+    out = re.sub(r"expression\s*\([^)]*\)", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?:javascript|vbscript)\s*:", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?:behavior|-moz-binding)\s*:[^;{}]*;?", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"url\s*\(\s*['\"]?\s*(?:javascript|vbscript|data\s*:\s*(?:text/html|image/svg))[^)]*\)", "", out, flags=re.IGNORECASE)
+    return out
 
 
 class _BloggerHTMLSanitizer(HTMLParser):
-    """Sanitize HTML for Blogger: strips <script>/unsafe tags, event handlers, javascript: URIs, and closes unclosed tags."""
+    """
+    Strict allowlist-based HTML & inline-SVG sanitizer for Blogger:
+    - Allows only safe Blogger formatting tags/attributes and static SVG geometry tags.
+    - Strips <script>, <iframe>, <object>, <embed>, active SVG elements (<animate*>, <set>, <foreignObject>),
+      all on* event handlers, unsafe URL schemes (javascript:/vbscript:/data:text/html/data:image/svg+xml),
+      and closes unclosed tags.
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
@@ -61,10 +147,14 @@ class _BloggerHTMLSanitizer(HTMLParser):
                 self.skip_depth += 1
             return
 
-        if t in FORBIDDEN_TAGS or t == "iframe":
+        if t in DROP_CONTENT_TAGS:
             if t not in VOID_TAGS:
                 self.skip_depth = 1
                 self.skip_tag = t
+            return
+
+        if t not in ALLOWED_ALL_TAGS:
+            # Unknown / disallowed tag: drop the tag wrapper safely
             return
 
         clean_attrs = self._clean_attrs(t, attrs)
@@ -77,14 +167,14 @@ class _BloggerHTMLSanitizer(HTMLParser):
 
     def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         t = tag.lower()
-        if self.skip_depth > 0 or t in FORBIDDEN_TAGS or t == "iframe":
+        if self.skip_depth > 0 or t in DROP_CONTENT_TAGS or t not in ALLOWED_ALL_TAGS:
             return
         clean_attrs = self._clean_attrs(t, attrs)
         attr_str = "".join(f' {k}="{html.escape(v, quote=True)}"' for k, v in clean_attrs)
         if t in VOID_TAGS:
             self.out.append(f"<{t}{attr_str} />")
         else:
-            self.out.append(f"<{t}{attr_str}></{t}>")
+            self.out.append(f"<{t}{attr_str} />" if t in ALLOWED_SVG_TAGS else f"<{t}{attr_str}></{t}>")
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -94,7 +184,7 @@ class _BloggerHTMLSanitizer(HTMLParser):
                 if self.skip_depth == 0:
                     self.skip_tag = None
             return
-        if t in VOID_TAGS or t in FORBIDDEN_TAGS or t == "iframe":
+        if t in VOID_TAGS or t in DROP_CONTENT_TAGS or t not in ALLOWED_ALL_TAGS:
             return
         if t in self.open_stack:
             while self.open_stack:
@@ -105,7 +195,10 @@ class _BloggerHTMLSanitizer(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         if self.skip_depth == 0:
-            self.out.append(data)
+            if self.open_stack and self.open_stack[-1] == "style":
+                self.out.append(_sanitize_css_text(data))
+            else:
+                self.out.append(data)
 
     def handle_entityref(self, name: str) -> None:
         if self.skip_depth == 0:
@@ -116,20 +209,34 @@ class _BloggerHTMLSanitizer(HTMLParser):
             self.out.append(f"&#{name};")
 
     def _clean_attrs(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> List[Tuple[str, str]]:
+        in_svg = tag in ALLOWED_SVG_TAGS
+        allowed = SVG_ALLOWED_ATTRS if in_svg else (GLOBAL_ALLOWED_ATTRS | TAG_ALLOWED_ATTRS.get(tag, set()))
         cleaned: List[Tuple[str, str]] = []
         for k, v in attrs:
             if not k:
                 continue
             kl = k.lower().strip()
             val = "" if v is None else v
-            if kl.startswith("on") or kl in ("srcdoc", "formaction"):
+            if kl.startswith("on"):
                 continue
-            if kl in ("href", "xlink:href") and not _is_safe_url(val, allow_data_image=False):
+            if kl not in allowed:
                 continue
-            if kl == "src" and not _is_safe_url(val, allow_data_image=(tag == "img")):
-                continue
-            if kl == "style" and re.search(r"expression\s*\(|javascript\s*:", val, re.IGNORECASE):
-                continue
+            if kl in ("href", "xlink:href"):
+                if in_svg:
+                    if not _is_safe_url(val, allow_data_image=False, fragment_only=True):
+                        continue
+                else:
+                    if not _is_safe_url(val, allow_data_image=False):
+                        continue
+            elif kl == "src":
+                if not _is_safe_url(val, allow_data_image=(tag == "img")):
+                    continue
+            elif kl == "style":
+                if _UNSAFE_CSS_RE.search(val):
+                    continue
+            elif kl == "target":
+                if val.strip().lower() not in ("_blank", "_self"):
+                    continue
             cleaned.append((kl, val))
         return cleaned
 
@@ -140,11 +247,73 @@ class _BloggerHTMLSanitizer(HTMLParser):
 
 
 def sanitize_blogger_html(raw_html: str) -> str:
-    """Strip unsafe scripts/handlers/broken tags while preserving clean Blogger HTML & scoped styles."""
+    """Apply strict allowlist sanitization while preserving clean Blogger HTML, scoped CSS & static SVG."""
     sanitizer = _BloggerHTMLSanitizer()
     sanitizer.feed(raw_html or "")
     sanitizer.close()
     return sanitizer.get_html().strip()
+
+
+def sanitize_svg_xml(svg_text: str) -> str:
+    """
+    Parse and strictly allowlist-sanitize standalone SVG XML:
+    - Rejects DOCTYPE/ENTITY declarations (XXE defense).
+    - Removes XML comments, <metadata>, <script>, <foreignObject>, <animate*>, <set>, all on* handlers,
+      and any non-internal href/xlink:href attributes.
+    - Guarantees xmlns="http://www.w3.org/2000/svg".
+    """
+    raw = (svg_text or "").strip()
+    if not raw:
+        raise ValueError("SVG markup cannot be empty.")
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", raw, re.IGNORECASE):
+        raise ValueError("SVG containing DOCTYPE or ENTITY declarations is not allowed.")
+
+    # Strip comments before XML parsing
+    raw = re.sub(r"<!--.*?-->", "", raw, flags=re.DOTALL).strip()
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as err:
+        raise ValueError(f"Invalid SVG XML markup: {err}") from err
+
+    def _local(tag_or_attr: str) -> str:
+        return tag_or_attr.split("}", 1)[-1]
+
+    if _local(root.tag).lower() != "svg":
+        raise ValueError("Root XML element must be <svg>.")
+
+    def _clean_elem(elem: ET.Element) -> ET.Element:
+        local_name = _local(elem.tag)
+        new_el = ET.Element(local_name)
+        if elem.text is not None:
+            new_el.text = elem.text
+        if elem.tail is not None:
+            new_el.tail = elem.tail
+
+        for attr_k, attr_v in elem.attrib.items():
+            # Normalize namespace-prefixed xlink:href
+            if "xlink" in attr_k.lower() and _local(attr_k).lower() == "href":
+                norm_k = "href"
+            else:
+                norm_k = _local(attr_k)
+            kl = norm_k.lower()
+            if kl.startswith("on") or kl not in SVG_ALLOWED_ATTRS:
+                continue
+            if kl in ("href", "xlink:href") and not _is_safe_url(attr_v, fragment_only=True):
+                continue
+            if kl == "style" and _UNSAFE_CSS_RE.search(attr_v):
+                continue
+            new_el.set(norm_k, attr_v)
+
+        for child in list(elem):
+            child_local = _local(child.tag).lower()
+            if child_local in DROP_CONTENT_TAGS or child_local not in ALLOWED_SVG_TAGS:
+                continue
+            new_el.append(_clean_elem(child))
+        return new_el
+
+    cleaned_root = _clean_elem(root)
+    cleaned_root.set("xmlns", "http://www.w3.org/2000/svg")
+    return ET.tostring(cleaned_root, encoding="unicode").strip()
 
 
 def _render_inline_md(text: str) -> str:

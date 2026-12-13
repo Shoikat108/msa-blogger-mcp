@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive 2-minute OAuth 2.0 setup CLI for msa-blogger-mcp (Windows, macOS, Linux & Termux)."""
+"""Interactive 2-minute OAuth 2.0 setup CLI with PKCE (S256), CSRF state & strict Google endpoint allowlist."""
 
 import argparse
 import json
@@ -12,14 +12,23 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__
 from .client import format_google_api_error
 from .config import get_default_os_config_dir, load_settings, secure_write_file
+from .security import (
+    OAuthSecurityError,
+    constant_time_equals,
+    generate_oauth_state,
+    generate_pkce_pair,
+    open_no_redirect,
+    validate_google_auth_uri,
+    validate_google_token_uri,
+)
 
 SCOPE = "https://www.googleapis.com/auth/blogger"
-DEFAULT_AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
+DEFAULT_AUTH_URI = "https://accounts.google.com/o/oauth2/v2/auth"
 DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
 
 
@@ -33,6 +42,88 @@ def _extract_code_from_input(raw_input: str) -> str:
         if "code" in qs and qs["code"]:
             return qs["code"][0].strip()
     return text
+
+
+def validate_oauth_callback_params(qs: Dict[str, List[str]], expected_state: str) -> str:
+    """Validate OAuth2 callback query parameters, enforcing cryptographic state verification."""
+    if "error" in qs and qs["error"]:
+        raise OAuthSecurityError(f"OAuth provider returned error: {qs['error'][0]}")
+    returned_state = (qs.get("state") or [""])[0].strip()
+    if not returned_state:
+        raise OAuthSecurityError("Missing OAuth 'state' parameter in callback (possible CSRF attempt).")
+    if not constant_time_equals(returned_state, expected_state):
+        raise OAuthSecurityError("OAuth 'state' parameter mismatch (possible CSRF attempt).")
+    code = (qs.get("code") or [""])[0].strip()
+    if not code:
+        raise OAuthSecurityError("Missing authorization 'code' in callback.")
+    return code
+
+
+def extract_verified_code_from_redirect(raw_input: str, expected_state: str) -> str:
+    """Parse a pasted redirect URL and strictly verify the returned OAuth state token."""
+    text = raw_input.strip()
+    if not text:
+        raise OAuthSecurityError("Empty redirect URL input.")
+    parsed = urllib.parse.urlparse(text)
+    query_str = parsed.query if parsed.query else (text.split("?", 1)[1] if "?" in text else "")
+    if not query_str:
+        raise OAuthSecurityError(
+            "Paste the full redirect URL containing both 'code' and 'state' query parameters to complete state verification."
+        )
+    qs = urllib.parse.parse_qs(query_str)
+    return validate_oauth_callback_params(qs, expected_state)
+
+
+def build_authorization_url(
+    client_id: str,
+    redirect_uri: str,
+    auth_uri: str,
+    state: str,
+    code_challenge: str,
+) -> str:
+    """Construct an allowlist-verified Google OAuth2 authorization URL with state and S256 PKCE."""
+    safe_auth_uri = validate_google_auth_uri(auth_uri)
+    params = urllib.parse.urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+    })
+    return f"{safe_auth_uri}?{params}"
+
+
+def exchange_code_for_tokens(
+    token_uri: str,
+    code: str,
+    client_id: str,
+    client_secret: str,
+    redirect_uri: str,
+    code_verifier: str,
+) -> Dict[str, Any]:
+    """Exchange an authorization code + PKCE code_verifier at the allowlisted Google token endpoint (no redirects)."""
+    safe_token_uri = validate_google_token_uri(token_uri)
+    body = urllib.parse.urlencode({
+        "code": code,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redirect_uri,
+        "grant_type": "authorization_code",
+        "code_verifier": code_verifier,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        safe_token_uri,
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with open_no_redirect(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def _load_or_prompt_client_credentials(
@@ -49,11 +140,13 @@ def _load_or_prompt_client_credentials(
         client = cfg.get("installed") or cfg.get("web")
         if not client or "client_id" not in client or "client_secret" not in client:
             raise ValueError(f"Invalid Google OAuth JSON format in {credentials_path}")
+        auth_uri = validate_google_auth_uri(str(client.get("auth_uri", DEFAULT_AUTH_URI)))
+        token_uri = validate_google_token_uri(str(client.get("token_uri", DEFAULT_TOKEN_URI)))
         return (
             str(client["client_id"]).strip(),
             str(client["client_secret"]).strip(),
-            str(client.get("auth_uri", DEFAULT_AUTH_URI)),
-            str(client.get("token_uri", DEFAULT_TOKEN_URI)),
+            auth_uri,
+            token_uri,
         )
 
     if not interactive or not sys.stdin.isatty():
@@ -80,11 +173,13 @@ def _load_or_prompt_client_credentials(
         client = cfg.get("installed") or cfg.get("web")
         if not client or "client_id" not in client or "client_secret" not in client:
             raise ValueError(f"Invalid Google OAuth JSON format in {p}")
+        auth_uri = validate_google_auth_uri(str(client.get("auth_uri", DEFAULT_AUTH_URI)))
+        token_uri = validate_google_token_uri(str(client.get("token_uri", DEFAULT_TOKEN_URI)))
         return (
             str(client["client_id"]).strip(),
             str(client["client_secret"]).strip(),
-            str(client.get("auth_uri", DEFAULT_AUTH_URI)),
-            str(client.get("token_uri", DEFAULT_TOKEN_URI)),
+            auth_uri,
+            token_uri,
         )
 
     cid = input("Google OAuth Client ID: ").strip()
@@ -100,7 +195,7 @@ def _discover_blogs(access_token: str) -> List[Dict[str, str]]:
         headers={"Authorization": f"Bearer {access_token}"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with open_no_redirect(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             items = data.get("items") or []
             return [
@@ -136,6 +231,8 @@ def run_oauth_flow(
         sys.stderr.write(f"Setup error: {err}\n")
         return 1
 
+    expected_state = generate_oauth_state()
+    code_verifier, code_challenge = generate_pkce_pair()
     result: Dict[str, Optional[str]] = {"code": None, "error": None}
     server: Optional[HTTPServer] = None
 
@@ -145,23 +242,28 @@ def run_oauth_flow(
         class OAuthCallbackHandler(BaseHTTPRequestHandler):
             def do_GET(self):
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                if "code" in qs:
-                    result["code"] = qs["code"][0]
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(
-                        b"<h2>msa-blogger-mcp: Authorization successful!</h2>"
-                        b"<p>You can close this browser tab and return to your terminal.</p>"
-                    )
-                elif "error" in qs:
-                    result["error"] = qs["error"][0]
-                    self.send_response(400)
-                    self.end_headers()
-                    self.wfile.write(b"Authorization failed.")
-                else:
+                if not qs:
                     self.send_response(404)
                     self.end_headers()
+                    return
+                try:
+                    verified_code = validate_oauth_callback_params(qs, expected_state)
+                except OAuthSecurityError as sec_err:
+                    result["error"] = str(sec_err)
+                    self.send_response(400)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(b"Authorization rejected: invalid or missing state parameter.")
+                    return
+
+                result["code"] = verified_code
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(
+                    b"<h2>msa-blogger-mcp: Authorization successful!</h2>"
+                    b"<p>You can close this browser tab and return to your terminal.</p>"
+                )
 
             def log_message(self, fmt, *args):
                 return
@@ -171,15 +273,13 @@ def run_oauth_flow(
         port = server.server_address[1]
         redirect_uri = f"http://127.0.0.1:{port}"
 
-    params = urllib.parse.urlencode({
-        "client_id": cid,
-        "redirect_uri": redirect_uri,
-        "response_type": "code",
-        "scope": SCOPE,
-        "access_type": "offline",
-        "prompt": "consent",
-    })
-    auth_url = f"{auth_uri}?{params}"
+    auth_url = build_authorization_url(
+        client_id=cid,
+        redirect_uri=redirect_uri,
+        auth_uri=auth_uri,
+        state=expected_state,
+        code_challenge=code_challenge,
+    )
 
     sys.stderr.write(
         "\nStep 1: Open this URL in your browser and approve Google Blogger access:\n\n"
@@ -196,15 +296,18 @@ def run_oauth_flow(
     if manual_only:
         sys.stderr.write(
             "Headless / Manual mode: After approving in any browser, copy the full redirected URL\n"
-            "(even if the browser says 'This site can't be reached' at 127.0.0.1) and paste it below:\n"
+            "(including both code and state query params) and paste it below:\n"
         )
         sys.stderr.flush()
-        pasted = input("Paste redirect URL or authorization code: ")
-        result["code"] = _extract_code_from_input(pasted)
+        pasted = input("Paste full redirect URL: ")
+        try:
+            result["code"] = extract_verified_code_from_redirect(pasted, expected_state)
+        except OAuthSecurityError as sec_err:
+            result["error"] = str(sec_err)
     else:
         sys.stderr.write(
             "Waiting for browser callback on 127.0.0.1...\n"
-            "(Headless / Termux tip: If you opened the link on another device, paste the redirected "
+            "(Headless / Termux tip: If you opened the link on another device, paste the full redirected "
             "http://127.0.0.1:... URL here and press Enter.)\n"
         )
         sys.stderr.flush()
@@ -213,9 +316,15 @@ def run_oauth_flow(
             def _stdin_listener():
                 try:
                     line = sys.stdin.readline()
-                    code = _extract_code_from_input(line)
-                    if code and result["code"] is None:
-                        result["code"] = code
+                    if not line.strip():
+                        return
+                    try:
+                        verified = extract_verified_code_from_redirect(line, expected_state)
+                        if result["code"] is None:
+                            result["code"] = verified
+                    except OAuthSecurityError as sec_err:
+                        if result["error"] is None:
+                            result["error"] = str(sec_err)
                 except Exception:
                     return
 
@@ -239,21 +348,21 @@ def run_oauth_flow(
         sys.stderr.write("Error: No authorization code received.\n")
         return 1
 
-    body = urllib.parse.urlencode({
-        "code": result["code"],
-        "client_id": cid,
-        "client_secret": csec,
-        "redirect_uri": redirect_uri,
-        "grant_type": "authorization_code",
-    }).encode("utf-8")
-
-    req = urllib.request.Request(token_uri, data=body, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            tok = json.loads(resp.read().decode("utf-8"))
+        tok = exchange_code_for_tokens(
+            token_uri=token_uri,
+            code=result["code"],
+            client_id=cid,
+            client_secret=csec,
+            redirect_uri=redirect_uri,
+            code_verifier=code_verifier,
+        )
     except urllib.error.HTTPError as err:
         err_body = err.read().decode("utf-8", errors="ignore")
         sys.stderr.write(format_google_api_error(err.code, err_body, context="Token exchange") + "\n")
+        return 1
+    except OAuthSecurityError as sec_err:
+        sys.stderr.write(f"Token exchange blocked: {sec_err}\n")
         return 1
 
     refresh_tok = tok.get("refresh_token", "")

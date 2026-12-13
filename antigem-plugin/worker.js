@@ -10,7 +10,126 @@ const STORAGE_KEYS = {
 
 const VERSION = "1.4.0";
 const API_BASE = "https://www.googleapis.com/blogger/v3";
+const ALLOWED_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token";
 const RETRYABLE_CODES = new Set([429, 500, 502, 503, 504]);
+const SAFE_RETRY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+function validateGoogleTokenUri(rawUri) {
+  const clean = String(rawUri || ALLOWED_GOOGLE_TOKEN_URI).trim();
+  let parsed;
+  try {
+    parsed = new URL(clean);
+  } catch (_) {
+    throw new Error(`Rejected invalid OAuth token_uri: ${clean}`);
+  }
+  const normalized = `${parsed.protocol}//${parsed.hostname.toLowerCase()}${parsed.pathname}`;
+  if (parsed.protocol !== "https:" || parsed.search || parsed.hash || parsed.username || parsed.password || normalized !== ALLOWED_GOOGLE_TOKEN_URI) {
+    throw new Error(`Rejected untrusted OAuth token_uri: ${clean}. Only ${ALLOWED_GOOGLE_TOKEN_URI} is allowed.`);
+  }
+  return normalized;
+}
+
+function detectImageFormat(bytes) {
+  if (!bytes || bytes.length < 6) return null;
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "jpeg";
+  if (bytes.length >= 12 && asciiAt(bytes, 0, 4) === "RIFF" && asciiAt(bytes, 8, 4) === "WEBP") return "webp";
+  const h6 = asciiAt(bytes, 0, 6);
+  if (h6 === "GIF87a" || h6 === "GIF89a") return "gif";
+  const head = bytesToUtf8(bytes.subarray(0, 512)).trimStart();
+  if (head.startsWith("<svg") || head.startsWith("<?xml") || head.startsWith("<!--")) {
+    const full = bytesToUtf8(bytes);
+    if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(full)) return null;
+    if (/<svg\b/i.test(full)) return "svg";
+  }
+  return null;
+}
+
+const ALLOWED_HTML_TAGS = new Set([
+  "a", "abbr", "article", "aside", "b", "blockquote", "br", "caption", "cite",
+  "code", "col", "colgroup", "dd", "del", "details", "dfn", "div", "dl", "dt",
+  "em", "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
+  "header", "hr", "i", "img", "ins", "kbd", "li", "main", "mark", "nav", "ol",
+  "p", "pre", "q", "s", "samp", "section", "small", "span", "strong", "style",
+  "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th", "thead",
+  "time", "tr", "u", "ul", "var", "wbr",
+  "svg", "g", "defs", "lineargradient", "radialgradient", "stop", "rect",
+  "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "tspan",
+  "title", "desc", "clippath", "mask", "pattern", "marker", "symbol", "use",
+]);
+const ALLOWED_ATTRS = new Set([
+  "id", "class", "title", "lang", "dir", "style", "role",
+  "aria-label", "aria-labelledby", "aria-describedby", "aria-hidden", "tabindex",
+  "href", "target", "rel", "src", "alt", "width", "height", "loading", "decoding",
+  "srcset", "sizes", "colspan", "rowspan", "scope", "headers", "span", "align",
+  "valign", "start", "type", "reversed", "open", "datetime", "cite",
+  "xmlns", "viewbox", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry",
+  "dx", "dy", "d", "points", "fill", "fill-opacity", "fill-rule", "stroke",
+  "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-dasharray",
+  "stroke-dashoffset", "stroke-opacity", "opacity", "transform", "font-family",
+  "font-size", "font-weight", "font-style", "text-anchor", "dominant-baseline",
+  "letter-spacing", "offset", "stop-color", "stop-opacity", "gradientunits",
+  "gradienttransform", "clip-path", "mask", "marker-start", "marker-mid",
+  "marker-end", "preserveaspectratio",
+]);
+const SAFE_RASTER_DATA_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+const UNSAFE_CSS_RE = /(?:expression\s*\(|javascript\s*:|vbscript\s*:|@import\b|behavior\s*:|-moz-binding\s*:|url\s*\(\s*['"]?\s*(?:javascript|vbscript|data\s*:\s*(?:text\/html|image\/svg)))/i;
+
+function isSafeAttrUrl(rawVal, isImgSrc, isSvgFragmentOnly) {
+  const decoded = decodeHtmlEntities(String(rawVal || "")).trim();
+  const compact = decoded.replace(/[\s\x00-\x1f]+/g, "").toLowerCase();
+  if (!compact) return false;
+  if (isSvgFragmentOnly) return compact.startsWith("#") && compact.length > 1;
+  if (isImgSrc && SAFE_RASTER_DATA_RE.test(decoded)) return true;
+  if (compact.startsWith("//")) return false;
+  return compact.startsWith("https://") || compact.startsWith("http://") || compact.startsWith("mailto:") || compact.startsWith("#") || compact.startsWith("/");
+}
+
+function sanitizeBloggerHtml(rawHtml) {
+  let s = String(rawHtml || "");
+  // Drop dangerous active subtrees completely
+  s = s.replace(/<(script|iframe|object|embed|applet|form|input|button|textarea|select|option|meta|base|link|frame|frameset|noscript|template|foreignobject|animate|animatetransform|animatemotion|set|handler|listener|metadata)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+  s = s.replace(/<(script|iframe|object|embed|applet|form|input|button|textarea|select|option|meta|base|link|frame|frameset|noscript|template|foreignobject|animate|animatetransform|animatemotion|set|handler|listener|metadata)\b[^>]*\/?>/gi, "");
+  // Sanitize <style> block contents
+  s = s.replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (_, _attrs, css) => {
+    const cleanCss = String(css || "")
+      .replace(/@import\b[^;]*;?/gi, "")
+      .replace(/expression\s*\([^)]*\)/gi, "")
+      .replace(/(?:javascript|vbscript)\s*:/gi, "")
+      .replace(/(?:behavior|-moz-binding)\s*:[^;{}]*;?/gi, "");
+    return `<style>${cleanCss}</style>`;
+  });
+  // Allowlist filter every remaining tag and its attributes
+  s = s.replace(/<\/?([a-zA-Z][a-zA-Z0-9:-]*)([^>]*)>/g, (full, rawTag, rawAttrs) => {
+    const tag = rawTag.toLowerCase();
+    if (!ALLOWED_HTML_TAGS.has(tag)) return "";
+    if (full.startsWith("</")) return `</${tag}>`;
+    const isSelfClose = /\/\s*>$/.test(full);
+    const isSvgTag = tag === "svg" || tag === "use" || tag === "path" || tag === "g" || tag === "rect" || tag === "circle" || tag === "line" || tag === "text";
+    const kept = [];
+    const attrRe = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let m;
+    while ((m = attrRe.exec(rawAttrs || "")) !== null) {
+      const k = m[1].toLowerCase();
+      const v = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : (m[4] || ""));
+      if (k.startsWith("on") || !ALLOWED_ATTRS.has(k)) continue;
+      if (k === "href") {
+        if (!isSafeAttrUrl(v, false, isSvgTag)) continue;
+      } else if (k === "src") {
+        if (!isSafeAttrUrl(v, tag === "img", false)) continue;
+      } else if (k === "style") {
+        if (UNSAFE_CSS_RE.test(v)) continue;
+      } else if (k === "target" && v.toLowerCase() !== "_blank" && v.toLowerCase() !== "_self") {
+        continue;
+      }
+      const escV = v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      kept.push(` ${k}="${escV}"`);
+    }
+    return `<${tag}${kept.join("")}${isSelfClose ? " />" : ">"}`;
+  });
+  return s.trim();
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -143,7 +262,14 @@ function stripImageMetadata(data) {
 
 function cleanSvgCode(svgText) {
   let out = String(svgText || "").trim();
-  out = out.replace(/<!--[\s\S]*?-->/g, "").replace(/<metadata\b[^>]*>[\s\S]*?<\/metadata>/gi, "");
+  if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(out)) {
+    throw new Error("SVG containing DOCTYPE or ENTITY declarations is not allowed.");
+  }
+  out = out.replace(/<!--[\s\S]*?-->/g, "");
+  out = sanitizeBloggerHtml(out);
+  if (!/<svg\b/i.test(out)) {
+    throw new Error("Valid <svg>...</svg> markup is required.");
+  }
   if (!/xmlns\s*=\s*["']http:\/\/www\.w3\.org\/2000\/svg["']/i.test(out)) {
     out = out.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
   }
@@ -267,12 +393,15 @@ function formatGoogleError(status, rawText, context = "") {
   return `${pfx}Google API error (HTTP ${status}): ${String(rawText || "").slice(0, 300)}`;
 }
 
-async function fetchWithRetry(url, init = {}, maxRetries = 3) {
+async function fetchWithRetry(url, init = {}, maxRetries = 3, idempotent = null) {
+  const method = String((init && init.method) || "GET").toUpperCase();
+  const canRetry = SAFE_RETRY_METHODS.has(method) || idempotent === true;
+  const effectiveRetries = canRetry ? Math.max(0, maxRetries) : 0;
   let attempt = 0;
-  while (attempt <= maxRetries) {
+  while (attempt <= effectiveRetries) {
     try {
       const resp = await fetch(url, init);
-      if (RETRYABLE_CODES.has(resp.status) && attempt < maxRetries) {
+      if (RETRYABLE_CODES.has(resp.status) && attempt < effectiveRetries) {
         const ra = Number(resp.headers.get("retry-after") || 0);
         const delayMs = ra > 0 ? Math.min(ra * 1000, 15000) : Math.round(600 * Math.pow(2, attempt) + Math.random() * 150);
         await sleep(delayMs);
@@ -281,7 +410,7 @@ async function fetchWithRetry(url, init = {}, maxRetries = 3) {
       }
       return resp;
     } catch (err) {
-      if (attempt < maxRetries) {
+      if (attempt < effectiveRetries) {
         await sleep(Math.round(600 * Math.pow(2, attempt)));
         attempt++;
         continue;
@@ -323,17 +452,19 @@ async function getAccessToken(forceRefresh = false) {
   }
   const nowSec = Date.now() / 1000;
   if (forceRefresh || !tok.access_token || nowSec >= (Number(tok.expires_at) || 0)) {
+    const safeTokenUri = validateGoogleTokenUri(tok.token_uri || ALLOWED_GOOGLE_TOKEN_URI);
     const form = new URLSearchParams({
       client_id: tok.client_id,
       client_secret: tok.client_secret,
       refresh_token: tok.refresh_token,
       grant_type: "refresh_token",
     });
-    const resp = await fetchWithRetry(tok.token_uri || "https://oauth2.googleapis.com/token", {
+    const resp = await fetchWithRetry(safeTokenUri, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: form.toString(),
-    });
+      redirect: "error",
+    }, 0, false);
     const txt = await resp.text();
     if (!resp.ok) throw new Error(formatGoogleError(resp.status, txt, "OAuth token refresh"));
     const fresh = JSON.parse(txt);
@@ -348,7 +479,7 @@ async function bloggerApi(method, path, payload = undefined, context = "Blogger 
   let token = await getAccessToken(false);
   for (const refreshed of [false, true]) {
     const headers = { Authorization: `Bearer ${token}` };
-    const init = { method, headers };
+    const init = { method, headers, redirect: "error" };
     if (payload !== undefined) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(payload);
@@ -404,7 +535,8 @@ async function uploadBytesToGitHub(rawBytes, safeName, commitMsg) {
       content: bytesToBase64(rawBytes),
       branch: cfg.github_branch,
     }),
-  });
+    redirect: "error",
+  }, 0, false);
   const txt = await resp.text();
   if (resp.status === 200 || resp.status === 201) {
     return `https://cdn.jsdelivr.net/gh/${cfg.github_repo}@${cfg.github_branch}/${remotePath}`;
@@ -490,8 +622,11 @@ async function handleTool(tool, args) {
       tok.refresh_token = a.refresh_token.trim();
       tok.expires_at = 0;
     }
-    if (typeof a.token_uri === "string" && a.token_uri.trim()) tok.token_uri = a.token_uri.trim();
-    if (!tok.token_uri) tok.token_uri = "https://oauth2.googleapis.com/token";
+    if (typeof a.token_uri === "string" && a.token_uri.trim()) {
+      tok.token_uri = validateGoogleTokenUri(a.token_uri.trim());
+    }
+    if (!tok.token_uri) tok.token_uri = ALLOWED_GOOGLE_TOKEN_URI;
+    else tok.token_uri = validateGoogleTokenUri(tok.token_uri);
 
     await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: cfg, [STORAGE_KEYS.TOKEN]: tok });
     return {
@@ -602,7 +737,7 @@ async function handleTool(tool, args) {
     const dryRun = Boolean(a.dry_run);
     const initialDraft = pubDate ? true : isDraft;
     const endpoint = `/blogs/${encodeURIComponent(bid)}/posts?isDraft=${initialDraft ? "true" : "false"}`;
-    const body = { kind: "blogger#post", title: String(a.title), content: String(a.html_content) };
+    const body = { kind: "blogger#post", title: String(a.title), content: sanitizeBloggerHtml(String(a.html_content)) };
     if (Array.isArray(a.labels)) body.labels = a.labels;
     if (typeof a.custom_meta_data === "string") body.customMetaData = a.custom_meta_data;
     if (typeof a.reader_comments === "string") body.readerComments = a.reader_comments;
@@ -637,7 +772,7 @@ async function handleTool(tool, args) {
     if (!pid) throw new Error("post_id is required.");
     const patch = {};
     if (a.title !== undefined) patch.title = String(a.title);
-    if (a.html_content !== undefined) patch.content = String(a.html_content);
+    if (a.html_content !== undefined) patch.content = sanitizeBloggerHtml(String(a.html_content));
     if (Array.isArray(a.labels)) patch.labels = a.labels;
     if (typeof a.published === "string" && a.published.trim()) patch.published = a.published.trim();
     if (typeof a.custom_meta_data === "string") patch.customMetaData = a.custom_meta_data;
@@ -719,7 +854,7 @@ async function handleTool(tool, args) {
     if (!a.title || !a.html_content) throw new Error("title and html_content are required.");
     const isDraft = a.is_draft !== false;
     const endpoint = `/blogs/${encodeURIComponent(bid)}/pages?isDraft=${isDraft ? "true" : "false"}`;
-    const body = { kind: "blogger#page", title: String(a.title), content: String(a.html_content) };
+    const body = { kind: "blogger#page", title: String(a.title), content: sanitizeBloggerHtml(String(a.html_content)) };
     if (a.dry_run) return { dry_run: true, action: "create_page", method: "POST", endpoint, effective_status: isDraft ? "DRAFT" : "LIVE", payload_summary: { title: body.title, content_length: body.content.length } };
     const created = await bloggerApi("POST", endpoint, body, "Create page");
     return compactPage(created, false, bid);
@@ -731,7 +866,7 @@ async function handleTool(tool, args) {
     if (!pgId) throw new Error("page_id is required.");
     const patch = {};
     if (a.title !== undefined) patch.title = String(a.title);
-    if (a.html_content !== undefined) patch.content = String(a.html_content);
+    if (a.html_content !== undefined) patch.content = sanitizeBloggerHtml(String(a.html_content));
     const qs = a.publish === true ? "?publish=true" : (a.revert === true ? "?revert=true" : "");
     if (!Object.keys(patch).length && !qs) throw new Error("Provide title, html_content, publish, or revert.");
     const endpoint = `/blogs/${encodeURIComponent(bid)}/pages/${encodeURIComponent(pgId)}${qs}`;
@@ -805,7 +940,7 @@ async function handleTool(tool, args) {
     const bid = await resolveBlogId(a);
     if (!a.title || !a.html_content) throw new Error("title and html_content are required.");
     if (a.dry_run) return await handleTool("create_post", Object.assign({}, a, { is_draft: true, dry_run: true }));
-    const body = { kind: "blogger#post", title: a.title, content: a.html_content };
+    const body = { kind: "blogger#post", title: a.title, content: sanitizeBloggerHtml(a.html_content) };
     if (Array.isArray(a.labels) && a.labels.length) body.labels = a.labels;
     const post = await bloggerApi("POST", `/blogs/${encodeURIComponent(bid)}/posts?isDraft=true`, body, "Create draft");
     const postId = post.id;
@@ -857,9 +992,14 @@ async function handleTool(tool, args) {
     const rawPath = a.image_path.trim();
     const b64 = await chrome.antigem.readFile({ path: rawPath, encoding: "base64" });
     const rawBytes = base64ToBytes(b64);
-    const baseName = (typeof a.filename === "string" && a.filename.trim()) ? a.filename.trim() : (rawPath.split("/").pop() || "image.jpg");
-    const safeName = baseName.replace(/[^a-zA-Z0-9._-]/g, "-");
-    const cleanBytes = safeName.toLowerCase().endsWith(".svg") ? utf8ToBytes(cleanSvgCode(bytesToUtf8(rawBytes))) : stripImageMetadata(rawBytes);
+    if (rawBytes.length > MAX_IMAGE_BYTES) throw new Error("Image exceeds maximum allowed size of 10 MB.");
+    const fmt = detectImageFormat(rawBytes);
+    if (!fmt) throw new Error("Unsupported or invalid image content (magic bytes must match PNG, JPEG, WebP, GIF, or valid SVG XML).");
+    const extMap = { png: ".png", jpeg: ".jpg", webp: ".webp", gif: ".gif", svg: ".svg" };
+    const baseName = (typeof a.filename === "string" && a.filename.trim()) ? a.filename.trim() : (rawPath.split("/").pop() || "image");
+    const safeStem = baseName.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9._-]/g, "-") || "image";
+    const safeName = `${safeStem}${extMap[fmt]}`;
+    const cleanBytes = fmt === "svg" ? utf8ToBytes(cleanSvgCode(bytesToUtf8(rawBytes))) : stripImageMetadata(rawBytes);
     return await uploadBytesToGitHub(cleanBytes, safeName, `Upload cleaned image: ${safeName}`);
   }
 

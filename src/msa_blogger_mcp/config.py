@@ -182,6 +182,12 @@ def load_settings() -> Dict[str, object]:
 
     # Support both MCP_HTTP_AUTH_TOKEN and MCP_API_KEY for Streamable HTTP / SSE auth
     http_auth_token = get_val("MCP_HTTP_AUTH_TOKEN", "") or get_val("MCP_API_KEY", "")
+    cors_raw = get_val("MCP_CORS_ORIGINS", "")
+    cors_origins: Tuple[str, ...] = tuple(
+        o.strip().rstrip("/")
+        for o in cors_raw.split(",")
+        if o.strip() and o.strip() != "*"
+    )
 
     return {
         "data_dir": data_dir,
@@ -209,5 +215,6 @@ def load_settings() -> Dict[str, object]:
         "fb_tmp_dir": fb_tmp_dir,
         "mcp_api_key": http_auth_token,
         "mcp_http_auth_token": http_auth_token,
+        "mcp_cors_origins": cors_origins,
         "backup_root": get_val("BLOGGER_BACKUP_ROOT", ""),
     }

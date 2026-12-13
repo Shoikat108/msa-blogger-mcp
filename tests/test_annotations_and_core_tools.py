@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import base64
-import email.message
-import io
 import json
 import os
 import struct
 import sys
 import tempfile
 import unittest
-import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -50,17 +47,6 @@ class _FakeResponse:
 
     def __exit__(self, exc_type, exc, tb):
         return False
-
-
-def _make_http_err(code: int, body: str = "") -> urllib.error.HTTPError:
-    hdrs = email.message.Message()
-    return urllib.error.HTTPError(
-        url="https://example.blogspot.com/2026/12/deleted.html",
-        code=code,
-        msg=f"HTTP {code}",
-        hdrs=hdrs,
-        fp=io.BytesIO(body.encode("utf-8")),
-    )
 
 
 class TestAnnotationsAndCore12Tools(unittest.TestCase):
@@ -163,26 +149,34 @@ class TestAnnotationsAndCore12Tools(unittest.TestCase):
         self.assertTrue(is_err)
         self.assertIn("not found", err_txt)
 
-        # Successful upload with metadata stripping + local file auto-deletion
+        # Default preserves local file; deletion requires BOTH delete_local=True and confirm_delete=True
         local_img = self.data_dir / "diagram 01.png"
         local_img.write_bytes(_make_png_with_metadata())
         mock_urlopen.return_value = _FakeResponse(201, json.dumps({"content": {"path": "images/diagram-01.png"}}))
 
-        out, is_err = self._call("upload_image", {"image_path": str(local_img), "delete_after_upload": True})
-        self.assertFalse(is_err, out)
-        self.assertIn("https://cdn.jsdelivr.net/gh/octocat/mock-blog-images@main/images/", out)
-        self.assertIn("auto-deleted", out)
-        self.assertFalse(local_img.exists())
+        out_default, err_default = self._call("upload_image", {"image_path": str(local_img)})
+        self.assertFalse(err_default, out_default)
+        self.assertIn("https://cdn.jsdelivr.net/gh/octocat/mock-blog-images@main/images/", out_default)
+        self.assertTrue(local_img.exists())
 
         sent_payload = json.loads(mock_urlopen.call_args[0][0].data.decode("utf-8"))
         uploaded_bytes = base64.b64decode(sent_payload["content"])
         self.assertNotIn(b"SecretMetadata", uploaded_bytes)
         self.assertNotIn(b"eXIf", uploaded_bytes)
 
-        # Keep local file when delete_after_upload=False
+        # Explicit delete_local=True + confirm_delete=True deletes the local file
+        out_del, err_del = self._call(
+            "upload_image",
+            {"image_path": str(local_img), "delete_local": True, "confirm_delete": True},
+        )
+        self.assertFalse(err_del, out_del)
+        self.assertIn("deleted after upload", out_del)
+        self.assertFalse(local_img.exists())
+
+        # Keep local file when delete_local=False
         local_img2 = self.data_dir / "keep_me.png"
         local_img2.write_bytes(_make_png_with_metadata())
-        out2, is_err2 = self._call("upload_image", {"image_path": str(local_img2), "delete_after_upload": False})
+        out2, is_err2 = self._call("upload_image", {"image_path": str(local_img2), "delete_local": False})
         self.assertFalse(is_err2, out2)
         self.assertTrue(local_img2.exists())
 
@@ -320,9 +314,11 @@ class TestAnnotationsAndCore12Tools(unittest.TestCase):
 
     @mock.patch("urllib.request.urlopen")
     def test_get_unshared_fb_posts_and_mark_fb_shared(self, mock_urlopen):
-        # Pre-mark post "100" as already shared and verify cleanup_image_path deletion
-        temp_img = self.data_dir / "temp_cover.jpg"
-        temp_img.write_bytes(b"\xff\xd8\xff\xd9")
+        # Pre-mark post "100" as already shared and verify cleanup_image_path deletion strictly inside fb_tmp
+        fb_tmp = self.data_dir / "fb_tmp"
+        fb_tmp.mkdir(parents=True, exist_ok=True)
+        temp_img = fb_tmp / "temp_cover.png"
+        temp_img.write_bytes(_make_png_with_metadata())
         m_txt, m_err = self._call(
             "mark_fb_shared",
             {
@@ -333,7 +329,7 @@ class TestAnnotationsAndCore12Tools(unittest.TestCase):
                 "cleanup_image_path": str(temp_img),
             },
         )
-        self.assertFalse(m_err)
+        self.assertFalse(m_err, m_txt)
         self.assertIn("recorded as shared", m_txt)
         self.assertIn("Temporary local image deleted.", m_txt)
         self.assertFalse(temp_img.exists())
@@ -383,28 +379,26 @@ class TestAnnotationsAndCore12Tools(unittest.TestCase):
         self.assertFalse(data["posts"][0]["featured_image_is_svg"])
         self.assertTrue(data["posts"][1]["featured_image_is_svg"])
 
+    @mock.patch("msa_blogger_mcp.server.safe_http_fetch")
     @mock.patch("urllib.request.urlopen")
-    def test_audit_fb_blogger_urls(self, mock_urlopen):
-        mock_urlopen.side_effect = [
-            # 1st call: active Blogger posts list
-            _FakeResponse(
-                200,
-                json.dumps({
-                    "items": [
-                        {
-                            "id": "201",
-                            "title": "Active Tutorial",
-                            "status": "LIVE",
-                            "published": "2026-12-01",
-                            "url": "https://myblog.example.com/2026/12/active-post.html",
-                        }
-                    ]
-                }),
-            ),
-            # 2nd call: dead URL returns HTTP 404
-            _make_http_err(404, "Not Found"),
-            # 3rd call: unknown URL returns HTTP 200 -> REVIEW_MANUALLY
-            _FakeResponse(200, "<html><body>Still alive page</body></html>", {"Content-Type": "text/html"}),
+    def test_audit_fb_blogger_urls(self, mock_urlopen, mock_safe_fetch):
+        mock_urlopen.return_value = _FakeResponse(
+            200,
+            json.dumps({
+                "items": [
+                    {
+                        "id": "201",
+                        "title": "Active Tutorial",
+                        "status": "LIVE",
+                        "published": "2026-12-01",
+                        "url": "https://myblog.example.com/2026/12/active-post.html",
+                    }
+                ]
+            }),
+        )
+        mock_safe_fetch.side_effect = [
+            (404, b"Not Found", {"content-type": "text/html"}, "https://myblog.example.com/2026/12/deleted-post.html"),
+            (200, b"<html><body>Still alive page</body></html>", {"content-type": "text/html"}, "https://myblog.example.com/2026/12/mystery-post.html"),
         ]
 
         txt, is_err = self._call(
@@ -436,21 +430,31 @@ class TestAnnotationsAndCore12Tools(unittest.TestCase):
         self.assertEqual(report["keep_active_blogger_count"], 1)
         self.assertEqual(report["keep_non_blogger_count"], 2)
 
-    @mock.patch("urllib.request.urlopen")
-    def test_download_image_for_fb(self, mock_urlopen):
+    @mock.patch("msa_blogger_mcp.server.safe_http_fetch")
+    def test_download_image_for_fb(self, mock_safe_fetch):
         # 1. Reject invalid scheme
         bad_txt, bad_err = self._call("download_image_for_fb", {"image_url": "ftp://example.com/pic.png"})
         self.assertTrue(bad_err)
         self.assertIn("http/https", bad_txt)
 
         # 2. Reject SVG image
-        mock_urlopen.return_value = _FakeResponse(200, b"<svg><rect/></svg>", {"Content-Type": "image/svg+xml"})
+        mock_safe_fetch.return_value = (
+            200,
+            b"<svg><rect/></svg>",
+            {"content-type": "image/svg+xml"},
+            "https://cdn.example.com/banner.svg",
+        )
         svg_txt, svg_err = self._call("download_image_for_fb", {"image_url": "https://cdn.example.com/banner.svg"})
         self.assertTrue(svg_err)
         self.assertIn("SVG", svg_txt)
 
         # 3. Download raster PNG, strip metadata, save cleanly to fb_tmp
-        mock_urlopen.return_value = _FakeResponse(200, _make_png_with_metadata(), {"Content-Type": "image/png"})
+        mock_safe_fetch.return_value = (
+            200,
+            _make_png_with_metadata(),
+            {"content-type": "image/png"},
+            "https://cdn.example.com/hero.png",
+        )
         out_path_str, dl_err = self._call(
             "download_image_for_fb",
             {"image_url": "https://cdn.example.com/hero.png", "filename": "fb_hero.png"},

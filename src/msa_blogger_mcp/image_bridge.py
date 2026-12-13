@@ -1,4 +1,4 @@
-"""Optional pluggable image upload bridge (GitHub + jsDelivr CDN or ImgBB) for Blogger posts."""
+"""Optional pluggable image upload bridge (GitHub + jsDelivr CDN or ImgBB) with magic-byte & symlink validation."""
 
 import base64
 import json
@@ -11,6 +11,20 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 from . import __version__
 from .client import http_request_with_retry
+from .security import (
+    MAX_IMAGE_BYTES,
+    FileSecurityError,
+    detect_image_format,
+    read_validated_local_image,
+)
+
+_EXT_BY_FORMAT = {
+    "png": ".png",
+    "jpeg": ".jpg",
+    "webp": ".webp",
+    "gif": ".gif",
+    "svg": ".svg",
+}
 
 
 def upload_via_pluggable_bridge(
@@ -23,15 +37,18 @@ def upload_via_pluggable_bridge(
     provider: str = "auto",
     alt_text: str = "",
     delete_after_upload: bool = False,
+    confirm_delete: bool = False,
     max_retries: int = 3,
     base_delay: float = 0.6,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Tuple[str, bool]:
     """
-    Upload an image asset to the user's configured backend since Blogger API v3 lacks native media upload:
+    Upload a validated image asset to the user's configured backend:
+    - Validates magic bytes (PNG/JPEG/WebP/GIF) or strict sanitized SVG XML (never trusts file extensions alone).
+    - Rejects symlinks and enforces a 10 MB file size cap.
+    - Preserves local source file by default; requires explicit confirm_delete=True alongside delete_after_upload=True.
     - Provider A ('github'): GitHub Repository + jsDelivr CDN (IMAGE_GITHUB_REPO, IMAGE_GITHUB_TOKEN, IMAGE_GITHUB_BRANCH)
     - Provider B ('imgbb'): ImgBB API (IMGBB_API_KEY)
-    Never crashes startup when unconfigured; returns clear setup instructions instead.
     """
     gh_repo = str(cfg.get("image_github_repo") or cfg.get("github_repo") or "").strip()
     gh_token = str(cfg.get("image_github_token") or cfg.get("github_token") or "").strip()
@@ -71,34 +88,48 @@ def upload_via_pluggable_bridge(
             "Get a free API key from https://api.imgbb.com/ and set IMGBB_API_KEY in your environment."
         ), True
 
-    # Load raw bytes from image_path or image_base64
+    # Load and strictly validate raw bytes from image_path or image_base64
     src_file: Optional[Path] = None
     if image_path and image_path.strip():
-        src_file = Path(image_path.strip()).expanduser()
-        if not src_file.is_file():
+        try:
+            src_file, raw_bytes, detected_fmt = read_validated_local_image(image_path, max_bytes=MAX_IMAGE_BYTES)
+        except FileNotFoundError:
             return f"Error: Local image file not found: {image_path}", True
-        raw_bytes = src_file.read_bytes()
+        except FileSecurityError as sec_err:
+            return f"Security Error: {sec_err}", True
         default_name = src_file.name
     elif image_base64 and image_base64.strip():
         b64_txt = image_base64.strip()
         if "," in b64_txt and b64_txt.lower().startswith("data:"):
             b64_txt = b64_txt.split(",", 1)[1]
+        if len(b64_txt) > int(MAX_IMAGE_BYTES * 1.4):
+            return f"Security Error: Base64 image exceeds maximum allowed size of {MAX_IMAGE_BYTES // (1024 * 1024)} MB.", True
         try:
             raw_bytes = base64.b64decode(b64_txt, validate=False)
         except Exception as err:
             return f"Error: Invalid base64 image payload: {err}", True
-        default_name = "asset.png"
+        if len(raw_bytes) > MAX_IMAGE_BYTES:
+            return f"Security Error: Image exceeds maximum allowed size of {MAX_IMAGE_BYTES // (1024 * 1024)} MB.", True
+        detected_fmt = detect_image_format(raw_bytes) or ""
+        if not detected_fmt:
+            return (
+                "Security Error: Unsupported or invalid image content. "
+                "Magic bytes must match PNG, JPEG, WebP, GIF, or valid SVG XML."
+            ), True
+        default_name = f"asset{_EXT_BY_FORMAT[detected_fmt]}"
     else:
         return "Error: Provide either 'image_path' (local file) or 'image_base64'.", True
 
     raw_name = (filename or default_name).strip()
-    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "-", Path(raw_name).name) or "asset.png"
-    is_svg = safe_name.lower().endswith(".svg") or raw_bytes.lstrip().startswith(b"<svg")
+    safe_stem = re.sub(r"[^a-zA-Z0-9._-]", "-", Path(raw_name).stem) or "asset"
+    safe_name = f"{safe_stem}{_EXT_BY_FORMAT[detected_fmt]}"
+    is_svg = detected_fmt == "svg"
 
     if is_svg:
-        if not safe_name.lower().endswith(".svg"):
-            safe_name += ".svg"
-        clean_bytes = clean_svg_fn(raw_bytes.decode("utf-8", errors="ignore")).encode("utf-8")
+        try:
+            clean_bytes = clean_svg_fn(raw_bytes.decode("utf-8")).encode("utf-8")
+        except Exception as svg_err:
+            return f"Security Error: SVG validation/sanitization failed: {svg_err}", True
     else:
         clean_bytes = strip_image_fn(raw_bytes)
 
@@ -127,14 +158,17 @@ def upload_via_pluggable_bridge(
             max_retries=max_retries,
             base_delay=base_delay,
             sleep_fn=sleep_fn,
+            idempotent=False,
+            allow_redirects=False,
         )
         if status not in (200, 201):
             return f"GitHub upload failed (HTTP {status}): {text[:300]}", True
 
         cdn_url = f"https://cdn.jsdelivr.net/gh/{gh_repo}@{gh_branch}/{remote_path}"
-        deleted = _maybe_cleanup_local(src_file, delete_after_upload)
+        deleted = _maybe_cleanup_local(src_file, delete_after_upload and confirm_delete)
         result = {
             "provider": "github_jsdelivr",
+            "format": detected_fmt,
             "url": cdn_url,
             "filename": safe_name,
             "bytes": len(clean_bytes),
@@ -169,6 +203,8 @@ def upload_via_pluggable_bridge(
         max_retries=max_retries,
         base_delay=base_delay,
         sleep_fn=sleep_fn,
+        idempotent=False,
+        allow_redirects=False,
     )
     if status not in (200, 201):
         return f"ImgBB upload failed (HTTP {status}): {text[:300]}", True
@@ -183,9 +219,10 @@ def upload_via_pluggable_bridge(
     if not img_url:
         return f"ImgBB upload response did not include an image URL: {text[:300]}", True
 
-    deleted = _maybe_cleanup_local(src_file, delete_after_upload)
+    deleted = _maybe_cleanup_local(src_file, delete_after_upload and confirm_delete)
     result = {
         "provider": "imgbb",
+        "format": detected_fmt,
         "url": img_url,
         "display_url": data.get("display_url", img_url),
         "width": data.get("width"),
@@ -197,8 +234,8 @@ def upload_via_pluggable_bridge(
     return json.dumps(result, indent=2, ensure_ascii=False), False
 
 
-def _maybe_cleanup_local(src_file: Optional[Path], delete_after: bool) -> bool:
-    if delete_after and src_file is not None and src_file.is_file():
+def _maybe_cleanup_local(src_file: Optional[Path], allow_delete: bool) -> bool:
+    if allow_delete and src_file is not None and src_file.is_file() and not src_file.is_symlink():
         try:
             src_file.unlink()
             return True
